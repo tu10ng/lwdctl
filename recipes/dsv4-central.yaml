@@ -8,6 +8,8 @@ common:
     HCCL_SOCKET_IFNAME: enp189s0f0
     PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
     ACL_OP_INIT_MODE: 1
+    OMP_PROC_BIND: 'false'
+    OMP_NUM_THREADS: 1
     VLLM_ASCEND_ENABLE_FLASHCOMM1: 1
     USE_MULTI_GROUPS_KV_CACHE: 1
     TASK_QUEUE_ENABLE: 1
@@ -20,9 +22,9 @@ common:
     LD_LIBRARY_PATH: /home/a00954194/ucx/ucx/lib
   args:
     host: 0.0.0.0
-    port: 7500
-    master-addr: 194.32.1.2
-    master-port: 29525
+    port: 8765
+    data-parallel-size: 1
+    enable-prefix-caching: false
     tensor-parallel-size: 8
     safetensors-load-strategy: prefetch
     max-model-len: 133120
@@ -36,6 +38,8 @@ common:
     enable-chunked-prefill: true
     attention_config: {indexer_kv_dtype: int8}
     tokenizer-mode: deepseek_v4
+    reasoning-parser: deepseek_v4
+    async-scheduling: true
     tool-call-parser: deepseek_v4
     enable-auto-tool-choice: true
     trust-remote-code: true
@@ -45,5 +49,5 @@ common:
 instances:
   cloud:
     role: cloud
-    defaults: {VLLM_ENGINE_READY_TIMEOUT_S: 1800}
+    defaults: {VLLM_LOGGING_LEVEL: INFO, VLLM_ENGINE_READY_TIMEOUT_S: 1800}
     env: {ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7'}

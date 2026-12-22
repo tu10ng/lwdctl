@@ -1,4 +1,5 @@
 """Declarative LWD launch bundle generator."""
+
 from __future__ import annotations
 
 import argparse
@@ -11,20 +12,44 @@ from typing import Any
 import yaml
 
 
+def unique_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode) -> dict[str, Any]:
+    mapping: dict[str, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=True)
+        if key in mapping:
+            raise ValueError(f"duplicate YAML key: {key}")
+        mapping[key] = loader.construct_object(value_node, deep=True)
+    return mapping
+
+
+class UniqueSafeLoader(yaml.SafeLoader):
+    pass
+
+
+UniqueSafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, unique_mapping
+)
+
+
 def deep_merge(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
     out = dict(a)
     for k, v in b.items():
-        if isinstance(out.get(k), dict) and isinstance(v, dict): out[k] = deep_merge(out[k], v)
-        else: out[k] = v
+        if isinstance(out.get(k), dict) and isinstance(v, dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = v
     return out
 
 
 def load(path: Path, seen: set[Path] | None = None) -> dict[str, Any]:
-    seen = seen or set(); path = path.resolve()
-    if path in seen: raise ValueError(f"recipe inheritance cycle: {path}")
-    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    seen = seen or set()
+    path = path.resolve()
+    if path in seen:
+        raise ValueError(f"recipe inheritance cycle: {path}")
+    data = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueSafeLoader) or {}
     parent = data.pop("extends", None)
-    if not parent: return data
+    if not parent:
+        return data
     base = load(path.parent / parent, seen | {path})
     replace_instances = data.pop("replace_instances", False)
     merged = deep_merge(base, data)
@@ -39,18 +64,24 @@ def load(path: Path, seen: set[Path] | None = None) -> dict[str, Any]:
 
 
 def scalar(value: Any) -> str:
-    if value is True: return "true"
-    if value is False: return "false"
-    if value is None: return ""
-    if isinstance(value, (dict, list)): return json.dumps(value, separators=(",", ":"))
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, separators=(",", ":"))
     return str(value)
 
 
 def resolve(value: Any, values: dict[str, Any]) -> Any:
     if isinstance(value, str) and value.startswith("@"):
         return values.get(value[1:], value)
-    if isinstance(value, dict): return {k: resolve(v, values) for k, v in value.items()}
-    if isinstance(value, list): return [resolve(v, values) for v in value]
+    if isinstance(value, dict):
+        return {k: resolve(v, values) for k, v in value.items()}
+    if isinstance(value, list):
+        return [resolve(v, values) for v in value]
     return value
 
 
@@ -60,10 +91,10 @@ def shell_env(name: str, value: Any) -> str:
         escaped = text.replace("\\", "\\\\").replace('"', '\\"')
         escaped = escaped.replace("${PYTHONPATH}", "${PYTHONPATH:-}")
         return f'export {name}="{escaped}"'
-    return f'export {name}={shlex.quote(text)}'
+    return f"export {name}={shlex.quote(text)}"
 
 
-def render(recipe_path: Path, out: Path, profile: str | None = None) -> list[Path]:
+def prepare(recipe_path: Path, profile: str | None = None) -> dict[str, Any]:
     cfg = load(recipe_path)
     if profile:
         selected = cfg.get("profiles", {}).get(profile)
@@ -82,38 +113,131 @@ def render(recipe_path: Path, out: Path, profile: str | None = None) -> list[Pat
     if mode not in ("lwd", "centralized"):
         raise ValueError(f"unsupported deployment mode: {mode}")
     instances = cfg.get("instances", {})
-    if not instances: raise ValueError("recipe has no instances")
+    if not instances:
+        raise ValueError("recipe has no instances")
     if mode == "lwd" and not cfg.get("layout"):
         raise ValueError("lwd recipe has no layout")
+    if mode == "lwd":
+        layout = cfg["layout"]
+        deployment = layout.get("deployment", {})
+        if deployment.get("mode") != 0 or deployment.get("scene") not in (
+            "lwd_cluster",
+            "edge_share",
+        ):
+            raise ValueError("expected deployment.mode: 0 and a supported scene")
+        for group in ("edges", "clouds"):
+            if not layout.get(group) or deployment.get(group + "_num") != len(
+                layout[group]
+            ):
+                raise ValueError(f"deployment.{group}_num must match {group}")
+    elif len(instances) != 1 or cfg.get("layout"):
+        raise ValueError("centralized requires one instance and no layout")
+    common = deep_merge(
+        cfg.get("common", {}), cfg.get("ucx", {}) if mode == "lwd" else {}
+    )
+    for name, spec in instances.items():
+        unknown = set(spec) - {
+            "role",
+            "model",
+            "env",
+            "defaults",
+            "args",
+            "prepend",
+            "sysctl",
+        }
+        if unknown or spec.get("role") not in ("edge", "cloud"):
+            raise ValueError(
+                f"invalid instance {name}: check role and fields {sorted(unknown)}"
+            )
+        merged = deep_merge(common, spec)
+        if not merged.get("model"):
+            raise ValueError(f"missing model for {name}")
+        args = {
+            k.replace("_", "-"): v
+            for k, v in merged.get("args", {}).items()
+            if v is not None
+        }
+        if args.get("enable-auto-tool-choice") and not args.get("tool-call-parser"):
+            raise ValueError("enable-auto-tool-choice requires tool-call-parser")
+        if spec["role"] == "edge" and "speculative-config" in args:
+            raise ValueError("edge must not set speculative-config")
+        if "lwd_config" in args.get("additional-config", {}):
+            raise ValueError("lwd_config is managed by lwdctl")
+    return cfg
+
+
+def render(recipe_path: Path, out: Path, profile: str | None = None) -> list[Path]:
+    cfg = prepare(recipe_path, profile)
+    mode = cfg.get("mode", "lwd")
+    instances = cfg["instances"]
     out.mkdir(parents=True, exist_ok=True)
-    topo = cfg.get("layout") if mode == "lwd" else None
-    if topo:
-        (out / "topology.yaml").write_text(yaml.safe_dump(topo, sort_keys=False), encoding="utf-8")
+    if mode == "lwd":
+        (out / "topology.yaml").write_text(
+            yaml.safe_dump(cfg["layout"], sort_keys=False),
+            encoding="utf-8",
+            newline="\n",
+        )
     generated = []
     for name, spec in instances.items():
         role = spec["role"]
-        merged = deep_merge(cfg.get("common", {}), cfg.get("ucx", {}) if mode == "lwd" else {})
-        merged = deep_merge(merged, {k: v for k, v in spec.items() if k not in ("role", "defaults", "env", "args", "model")})
-        env = deep_merge(merged.get("env", {}), spec.get("env", {}))
-        defaults = deep_merge(merged.get("defaults", {}), spec.get("defaults", {}))
+        merged = deep_merge(
+            cfg.get("common", {}), cfg.get("ucx", {}) if mode == "lwd" else {}
+        )
+        merged = deep_merge(merged, spec)
+        env = merged.get("env", {})
+        defaults = merged.get("defaults", {})
         env = {k: resolve(v, {**defaults, **env}) for k, v in env.items()}
-        env = {k: resolve(v, {**defaults, **env}) for k, v in env.items()}
-        args = deep_merge(merged.get("args", {}), spec.get("args", {}))
-        args = {k: resolve(v, {**defaults, **env}) for k, v in args.items() if v is not None}
-        model = spec.get("model", merged.get("model", "${MODEL_PATH:-/weight/model}"))
-        prepend = deep_merge(merged.get("prepend", {}), spec.get("prepend", {}))
-        lines = ["#!/usr/bin/env bash", "# Generated by lwdctl. Edit the recipe and regenerate.", "set -euo pipefail", "", 'SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"']
-        for k, v in defaults.items(): lines.append(f'{k}="${{{k}:-{scalar(v)}}}"')
-        for k, v in env.items(): lines.append(shell_env(k, v))
-        for k, v in prepend.items(): lines.append(f'export {k}="{scalar(v)}${{{k}:+:${k}}}"')
-        lines += ["", f'MODEL_PATH="${{MODEL_PATH:-{model}}}"', 'TOPOLOGY="${SCRIPT_DIR}/topology.yaml"', "", 'vllm serve "$MODEL_PATH" \\']
+        args = {
+            k.replace("_", "-"): resolve(v, {**defaults, **env})
+            for k, v in merged.get("args", {}).items()
+            if v is not None
+        }
+        model = merged["model"]
+        prepend = merged.get("prepend", {})
+        lines = [
+            "#!/usr/bin/env bash",
+            "# Generated by lwdctl. Edit the recipe and regenerate.",
+            "set -euo pipefail",
+            "",
+        ]
+        if mode == "lwd":
+            lines.extend(
+                [
+                    'SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"',
+                    'TOPOLOGY="${SCRIPT_DIR}/topology.yaml"',
+                ]
+            )
+        if merged.get("sysctl"):
+            lines += [
+                "# Host-wide tuning: opt in explicitly.",
+                'if [[ "${LWDCTL_APPLY_SYSCTL:-0}" == 1 ]]; then',
+            ]
+            for key, value in merged["sysctl"].items():
+                option = "" if key == "kernel.sched_migration_cost_ns" else "-w "
+                lines.append(f"  sysctl {option}{shlex.quote(f'{key}={value}')}")
+            lines.append("fi")
+        for k, v in defaults.items():
+            lines.append(f'export {k}="${{{k}:-{scalar(v)}}}"')
+        for k, v in env.items():
+            lines.append(shell_env(k, v))
+        for k, v in prepend.items():
+            lines.append(f'export {k}="{scalar(v)}${{{k}:+:${k}}}"')
+        lines += [
+            "",
+            f'MODEL_PATH="${{MODEL_PATH:-{model}}}"',
+            "",
+            'vllm serve "$MODEL_PATH" \\',
+        ]
         for key, val in args.items():
             if key == "additional-config":
                 continue
             flag = "--" + key.replace("_", "-")
-            if val is True: lines.append(f"  {flag} \\")
-            elif val is False: lines.append(f"  --no-{key.replace('_', '-')} \\")
-            else: lines.append(f"  {flag} {shlex.quote(scalar(val))} \\")
+            if val is True:
+                lines.append(f"  {flag} \\")
+            elif val is False:
+                lines.append(f"  --no-{key.replace('_', '-')} \\")
+            else:
+                lines.append(f"  {flag} {shlex.quote(scalar(val))} \\")
         extra = args.get("additional-config", {})
         if mode == "lwd":
             lwd_config = {"path": "${TOPOLOGY}", "role": role, "instance_id": 0}
@@ -123,7 +247,10 @@ def render(recipe_path: Path, out: Path, profile: str | None = None) -> list[Pat
             lines.append(f'  --additional-config "{encoded}"')
         else:
             lines[-1] = lines[-1].removesuffix(" \\")
-        target = out / f"start_{name}.sh"; target.write_text("\n".join(lines) + "\n", encoding="utf-8"); target.chmod(0o755); generated.append(target)
+        target = out / f"start_{name}.sh"
+        target.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+        target.chmod(0o755)
+        generated.append(target)
     return generated
 
 
@@ -131,17 +258,30 @@ def main() -> int:
     p = argparse.ArgumentParser(prog="lwdctl")
     sub = p.add_subparsers(dest="cmd", required=True)
     for cmd in ("validate", "generate", "inspect"):
-        x = sub.add_parser(cmd); x.add_argument("recipe"); x.add_argument("-o", "--output", default="dist"); x.add_argument("--profile")
+        x = sub.add_parser(cmd)
+        x.add_argument("recipe")
+        x.add_argument("-o", "--output", default="dist")
+        x.add_argument("--profile")
     args = p.parse_args()
     try:
-        cfg = load(Path(args.recipe))
-        if args.cmd == "validate": print(json.dumps({"valid": True, "instances": list(cfg.get("instances", {}))}))
-        elif args.cmd == "inspect": print(yaml.safe_dump(cfg, sort_keys=False))
+        if args.cmd != "generate":
+            cfg = prepare(Path(args.recipe), args.profile)
+        if args.cmd == "validate":
+            print(
+                json.dumps({"valid": True, "instances": list(cfg.get("instances", {}))})
+            )
+        elif args.cmd == "inspect":
+            print(yaml.safe_dump(cfg, sort_keys=False))
         else:
             files = render(Path(args.recipe), Path(args.output), args.profile)
-            print(json.dumps({"generated": [str(x) for x in files]}, ensure_ascii=False))
+            print(
+                json.dumps({"generated": [str(x) for x in files]}, ensure_ascii=False)
+            )
         return 0
     except (OSError, ValueError, yaml.YAMLError) as exc:
-        print(f"lwdctl: {exc}", file=sys.stderr); return 2
+        print(f"lwdctl: {exc}", file=sys.stderr)
+        return 2
 
-if __name__ == "__main__": raise SystemExit(main())
+
+if __name__ == "__main__":
+    raise SystemExit(main())

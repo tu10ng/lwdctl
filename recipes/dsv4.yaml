@@ -18,14 +18,20 @@ layout:
       dp: [{dp_idx: 0, addr: 189.32.1.2, ctrl_port: 5558, data_port: 5560}]
   instance_links: [{edge: 0, cloud: 0}]
 common:
+  sysctl:
+    vm.swappiness: 0
+    kernel.numa_balancing: 0
+    kernel.sched_migration_cost_ns: 50000
   model: /weight/DeepSeek-V4-Flash-w8a8-mtp
   defaults: {NIC_NAME: enp189s0f0, VLLM_LOGGING_LEVEL: INFO, VLLM_LWD_LOG_LEVEL: INFO, VLLM_ENGINE_READY_TIMEOUT_S: 1800}
   env:
     VLLM_HOST_IP: 189.32.1.2
-    GLOO_SOCKET_IFNAME: '@NIC_NAME'
+    GLOO_SOCKET_IFNAME: lo
     HCCL_SOCKET_IFNAME: '@NIC_NAME'
     PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
     ACL_OP_INIT_MODE: 1
+    OMP_PROC_BIND: 'false'
+    OMP_NUM_THREADS: 1
     VLLM_ASCEND_ENABLE_FLASHCOMM1: 1
     USE_MULTI_GROUPS_KV_CACHE: 1
     TASK_QUEUE_ENABLE: 1
@@ -39,7 +45,7 @@ common:
   args:
     host: 0.0.0.0
     port: 9725
-    master-addr: &master 194.32.1.2
+    master-addr: 194.32.1.2
     master-port: 29525
     safetensors-load-strategy: prefetch
     max-model-len: 133120
@@ -53,18 +59,22 @@ common:
     enable-chunked-prefill: true
     attention_config: {indexer_kv_dtype: int8}
     tokenizer-mode: deepseek_v4
+    reasoning-parser: deepseek_v4
+    async-scheduling: true
     tool-call-parser: deepseek_v4
     enable-auto-tool-choice: true
     trust-remote-code: true
-    speculative-config: {num_speculative_tokens: 1, method: mtp}
     compilation-config: {cudagraph_mode: FULL_DECODE_ONLY}
     additional-config: {enable_cpu_binding: true, ascend_compilation_config: {enable_npugraph_ex: false, enable_static_kernel: false}, multistream_overlap_shared_expert: false}
 instances:
   edge:
     role: edge
-    env: {VLLM_HOST_IP: 194.32.1.2, ASCEND_RT_VISIBLE_DEVICES: 4}
+    env: {VLLM_HOST_IP: 194.32.1.2, ASCEND_RT_VISIBLE_DEVICES: 4, VLLM_ASCEND_ENABLE_FLASHCOMM1: 0}
     args: {port: 9725, tensor-parallel-size: 1, compilation-config: {cudagraph_mode: NONE}}
   cloud:
     role: cloud
     env: {VLLM_HOST_IP: 189.32.1.2}
-    args: {port: 7500, master-addr: *master, tensor-parallel-size: 8}
+    args:
+      port: 7500
+      tensor-parallel-size: 8
+      speculative-config: {num_speculative_tokens: 1, method: mtp}

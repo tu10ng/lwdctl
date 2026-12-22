@@ -8,7 +8,7 @@ layout:
     data_plane: {traffic_class: 108, sl: 3}
     ctrl_plane: {dscp: 46}
   feature_ctrl:
-    enable_early_recv: false
+    enable_early_recv: true
     scramble: {enable: false, device_id: null, custom_factor: null}
   edges:
     - id: 0
@@ -22,7 +22,7 @@ common:
   defaults: {NIC_NAME: enp162s0f0, VLLM_LOGGING_LEVEL: DEBUG, VLLM_LWD_LOG_LEVEL: DEBUG, VLLM_ENGINE_READY_TIMEOUT_S: 1800}
   env:
     VLLM_HOST_IP: 51.232.0.2
-    GLOO_SOCKET_IFNAME: '@NIC_NAME'
+    GLOO_SOCKET_IFNAME: lo
     HCCL_OP_EXPANSION_MODE: AIV
     HCCL_TRANSFER_TIMEOUT: 600
     HCCL_EXEC_TIMEOUT: 3600
@@ -44,6 +44,9 @@ common:
     safetensors-load-strategy: prefetch
     data-parallel-size: 1
     pipeline-parallel-size: 1
+    async-scheduling: true
+    seed: 1024
+    enable-expert-parallel: true
     served-model-name: glm53flash
     tool-call-parser: glm47
     reasoning-parser: glm47
@@ -58,15 +61,22 @@ common:
     mamba-ssm-cache-dtype: bfloat16
     limit-mm-per-prompt: {image: 1, video: 0}
     compilation-config: {cudagraph_mode: FULL_DECODE_ONLY}
-    speculative-config: {num_speculative_tokens: 5, method: deepseek_mtp, enforce_eager: false}
     additional-config: {multistream_overlap_shared_expert: true}
 instances:
   edge:
     role: edge
-    env: {VLLM_HOST_IP: 18.32.1.2, GLOO_SOCKET_IFNAME: lo, ASCEND_RT_VISIBLE_DEVICES: 0}
+    env: {VLLM_HOST_IP: 18.32.1.2, ASCEND_RT_VISIBLE_DEVICES: 0}
     model: /home/extra/GLM-5.3-Flash-w8a8
-    args: {port: 9725, tensor-parallel-size: 1, compilation-config: {cudagraph_mode: NONE}}
+    args: {port: 9725, api-server-count: 1, tensor-parallel-size: 1, compilation-config: {cudagraph_mode: NONE}}
   cloud:
     role: cloud
-    env: {VLLM_HOST_IP: 51.232.0.2, ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15'}
-    args: {port: 8998, tensor-parallel-size: 16}
+    env:
+      VLLM_HOST_IP: 51.232.0.2
+      ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15'
+      UCX_NET_DEVICES: 'rocep162s0f0:1,enp162s0f0'
+    prepend:
+      LD_LIBRARY_PATH: /home/nightshift/rdma:/home/a00954194/ucx/ucx/lib
+    args:
+      port: 8998
+      tensor-parallel-size: 16
+      speculative-config: {num_speculative_tokens: 5, method: deepseek_mtp, enforce_eager: false}

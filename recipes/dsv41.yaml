@@ -18,7 +18,7 @@ layout:
       dp: [{dp_idx: 0, addr: 189.32.1.2, ctrl_port: 5550, data_port: 5700}]
   instance_links: [{edge: 0, cloud: 0}]
 common:
-  defaults: {VLLM_ENGINE_READY_TIMEOUT_S: 3600}
+  defaults: {VLLM_LOGGING_LEVEL: INFO, VLLM_ENGINE_READY_TIMEOUT_S: 3600}
   env:
     GLOO_SOCKET_IFNAME: enp189s0f0
     TP_SOCKET_IFNAME: enp189s0f0

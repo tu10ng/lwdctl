@@ -3,6 +3,7 @@ common:
   model: /weight/GLM-5.3-Flash-w8a8
   defaults: {NIC_NAME: enp162s0f0, VLLM_LOGGING_LEVEL: DEBUG, VLLM_ENGINE_READY_TIMEOUT_S: 1800}
   env:
+    VLLM_USE_V2_MODEL_RUNNER: 1
     VLLM_HOST_IP: 51.232.0.2
     GLOO_SOCKET_IFNAME: '@NIC_NAME'
     HCCL_OP_EXPANSION_MODE: AIV
@@ -21,15 +22,14 @@ common:
     LD_LIBRARY_PATH: /home/nightshift/ucx/ucx/lib
   args:
     host: 0.0.0.0
-    master-addr: 18.32.1.2
-    master-port: 29998
+    enable-prefix-caching: false
+    async-scheduling: true
+    seed: 1024
+    enable-expert-parallel: true
     safetensors-load-strategy: prefetch
     data-parallel-size: 1
     pipeline-parallel-size: 1
     served-model-name: glm53flash
-    tool-call-parser: glm47
-    reasoning-parser: glm47
-    enable-auto-tool-choice: true
     max-num-seqs: 40
     max-model-len: 133100
     max-num-batched-tokens: 8192
@@ -45,6 +45,6 @@ common:
 instances:
   cloud:
     role: cloud
-    defaults: {API_PORT: 8998, CLOUD_DEVICES: '0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15'}
+    defaults: {API_PORT: 9725, CLOUD_DEVICES: '0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15'}
     env: {ASCEND_RT_VISIBLE_DEVICES: '@CLOUD_DEVICES'}
     args: {port: '@API_PORT', tensor-parallel-size: 16}

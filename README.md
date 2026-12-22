@@ -16,6 +16,10 @@ bash dist/qwen/start_edge.sh
 
 A generated bundle contains one `start_<instance>.sh` per role and, when the recipe has `layout`, a `topology.yaml` next to the scripts. The scripts are standalone and only need the target machine's existing vLLM/Ascend environment and model files.
 
+The DSV4 LWD scripts include three host-wide sysctl settings. They are **off by default**. Only on a host where these changes are approved, set `LWDCTL_APPLY_SYSCTL=1` when launching the edge or cloud script. This changes kernel settings beyond the server process; a failed sysctl stops startup. Centralized scripts do not apply these settings.
+
+`validate` checks the selected profile, duplicate YAML keys, deployment counts and selected argument constraints. It does not load the installed vLLM or probe network devices. Check each generated script separately with `for s in dist/*/start_*.sh; do bash -n "$s" || exit 1; done`.
+
 ## Recipe model
 
 - `mode: lwd` (default): one script per edge/cloud instance plus `topology.yaml` and `lwd_config`.

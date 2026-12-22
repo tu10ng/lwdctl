@@ -24,6 +24,9 @@ ucx:
     trust-remote-code: true
 layout:
   deployment:
+    mode: 0
+    edges_num: 1
+    clouds_num: 1
     scene: lwd_cluster
     data_plane_comm: host
     data_plane_host: {deployment: in_process}
