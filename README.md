@@ -18,12 +18,13 @@ A generated bundle contains one `start_<instance>.sh` per role and, when the rec
 
 ## Recipe model
 
-- `common`: shared model, environment, and vLLM arguments.
-- `ucx`: shared UCX environment and arguments.
-- `instances`: role-specific overrides and device selection.
+- `mode: lwd` (default): one script per edge/cloud instance plus `topology.yaml` and `lwd_config`.
+- `mode: centralized`: one standalone model-server script, with no topology or LWD config.
 - `layout`: LWD topology copied into the generated bundle.
 - `profiles`: optional named overrides such as APC on/off.
 
-Values beginning with `@` refer to a value in the same instance's defaults or environment, for example `ASCEND_RT_VISIBLE_DEVICES: '@CLOUD_DEVICES'`.
+Centralized starting points are `recipes/dsv4-central.yaml` and `recipes/glm53-central.yaml`; LWD bundles use `recipes/dsv4.yaml` and `recipes/glm53.yaml`.
+
+Values beginning with `@` refer to a value in the same instance's defaults or environment, for example `ASCEND_RT_VISIBLE_DEVICES: '@CLOUD_DEVICES'`. Strings containing `${NAME}` are emitted as double-quoted shell values so the variable expands when the script runs.
 
 This first version intentionally does not create containers, manage images, provide a web page, or connect to the inference machines. Those can be added after the generated scripts and recipe schema are stable.

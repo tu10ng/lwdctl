@@ -1,0 +1,49 @@
+mode: centralized
+common:
+  model: /weight/DeepSeek-V4-Flash-w8a8-mtp
+  env:
+    VLLM_USE_V2_MODEL_RUNNER: 1
+    VLLM_HOST_IP: 189.32.1.2
+    GLOO_SOCKET_IFNAME: enp189s0f0
+    HCCL_SOCKET_IFNAME: enp189s0f0
+    PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+    ACL_OP_INIT_MODE: 1
+    VLLM_ASCEND_ENABLE_FLASHCOMM1: 1
+    USE_MULTI_GROUPS_KV_CACHE: 1
+    TASK_QUEUE_ENABLE: 1
+    HCCL_OP_EXPANSION_MODE: AIV
+    HCCL_BUFFSIZE: 1024
+    USE_MULTI_BLOCK_POOL: 1
+    ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7'
+  prepend:
+    LD_PRELOAD: /usr/local/Ascend/cann-9.2.1/aarch64-linux/lib64/libjemalloc.so
+    LD_LIBRARY_PATH: /home/a00954194/ucx/ucx/lib
+  args:
+    host: 0.0.0.0
+    port: 7500
+    master-addr: 194.32.1.2
+    master-port: 29525
+    tensor-parallel-size: 8
+    safetensors-load-strategy: prefetch
+    max-model-len: 133120
+    max-num-batched-tokens: 8192
+    served-model-name: dsv4
+    gpu-memory-utilization: 0.90
+    max-num-seqs: 120
+    quantization: ascend
+    block-size: 128
+    enable-expert-parallel: true
+    enable-chunked-prefill: true
+    attention_config: {indexer_kv_dtype: int8}
+    tokenizer-mode: deepseek_v4
+    tool-call-parser: deepseek_v4
+    enable-auto-tool-choice: true
+    trust-remote-code: true
+    speculative-config: {num_speculative_tokens: 1, method: mtp}
+    compilation-config: {cudagraph_mode: FULL_DECODE_ONLY}
+    additional-config: {enable_cpu_binding: true, ascend_compilation_config: {enable_npugraph_ex: false, enable_static_kernel: false}, multistream_overlap_shared_expert: false}
+instances:
+  cloud:
+    role: cloud
+    defaults: {VLLM_ENGINE_READY_TIMEOUT_S: 1800}
+    env: {ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7'}

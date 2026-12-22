@@ -1,9 +1,13 @@
 """Declarative LWD launch bundle generator."""
 from __future__ import annotations
 
-import argparse, json, os, shlex, subprocess, sys
+import argparse
+import json
+import shlex
+import sys
 from pathlib import Path
 from typing import Any
+
 import yaml
 
 
@@ -22,7 +26,16 @@ def load(path: Path, seen: set[Path] | None = None) -> dict[str, Any]:
     parent = data.pop("extends", None)
     if not parent: return data
     base = load(path.parent / parent, seen | {path})
-    return deep_merge(base, data)
+    replace_instances = data.pop("replace_instances", False)
+    merged = deep_merge(base, data)
+    if replace_instances:
+        merged["instances"] = data.get("instances", {})
+        for section in ("common", "ucx"):
+            if section in data:
+                merged[section] = data[section]
+            else:
+                merged.pop(section, None)
+    return merged
 
 
 def scalar(value: Any) -> str:
@@ -42,7 +55,12 @@ def resolve(value: Any, values: dict[str, Any]) -> Any:
 
 
 def shell_env(name: str, value: Any) -> str:
-    return f'export {name}={shlex.quote(scalar(value))}'
+    text = scalar(value)
+    if isinstance(value, str) and "${" in value:
+        escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+        escaped = escaped.replace("${PYTHONPATH}", "${PYTHONPATH:-}")
+        return f'export {name}="{escaped}"'
+    return f'export {name}={shlex.quote(text)}'
 
 
 def render(recipe_path: Path, out: Path, profile: str | None = None) -> list[Path]:
@@ -60,16 +78,21 @@ def render(recipe_path: Path, out: Path, profile: str | None = None) -> list[Pat
                 )
         cfg["ucx"] = deep_merge(cfg.get("ucx", {}), selected.get("ucx", {}))
         cfg["layout"] = deep_merge(cfg.get("layout", {}), selected.get("layout", {}))
+    mode = cfg.get("mode", "lwd")
+    if mode not in ("lwd", "centralized"):
+        raise ValueError(f"unsupported deployment mode: {mode}")
     instances = cfg.get("instances", {})
     if not instances: raise ValueError("recipe has no instances")
+    if mode == "lwd" and not cfg.get("layout"):
+        raise ValueError("lwd recipe has no layout")
     out.mkdir(parents=True, exist_ok=True)
-    topo = cfg.get("layout")
+    topo = cfg.get("layout") if mode == "lwd" else None
     if topo:
         (out / "topology.yaml").write_text(yaml.safe_dump(topo, sort_keys=False), encoding="utf-8")
     generated = []
     for name, spec in instances.items():
         role = spec["role"]
-        merged = deep_merge(cfg.get("common", {}), cfg.get("ucx", {}))
+        merged = deep_merge(cfg.get("common", {}), cfg.get("ucx", {}) if mode == "lwd" else {})
         merged = deep_merge(merged, {k: v for k, v in spec.items() if k not in ("role", "defaults", "env", "args", "model")})
         env = deep_merge(merged.get("env", {}), spec.get("env", {}))
         defaults = deep_merge(merged.get("defaults", {}), spec.get("defaults", {}))
@@ -91,10 +114,15 @@ def render(recipe_path: Path, out: Path, profile: str | None = None) -> list[Pat
             if val is True: lines.append(f"  {flag} \\")
             elif val is False: lines.append(f"  --no-{key.replace('_', '-')} \\")
             else: lines.append(f"  {flag} {shlex.quote(scalar(val))} \\")
-        extra = {"lwd_config": {"path": "${TOPOLOGY}", "role": role, "instance_id": 0}}
-        if isinstance(args.get("additional-config"), dict): extra = deep_merge(args["additional-config"], extra)
-        encoded = json.dumps(extra, separators=(",", ":")).replace('"', '\\"')
-        lines.append(f'  --additional-config "{encoded}"')
+        extra = args.get("additional-config", {})
+        if mode == "lwd":
+            lwd_config = {"path": "${TOPOLOGY}", "role": role, "instance_id": 0}
+            extra = deep_merge(extra, {"lwd_config": lwd_config})
+        if extra:
+            encoded = json.dumps(extra, separators=(",", ":")).replace('"', '\\"')
+            lines.append(f'  --additional-config "{encoded}"')
+        else:
+            lines[-1] = lines[-1].removesuffix(" \\")
         target = out / f"start_{name}.sh"; target.write_text("\n".join(lines) + "\n", encoding="utf-8"); target.chmod(0o755); generated.append(target)
     return generated
 
