@@ -48,7 +48,18 @@ def shell_env(name: str, value: Any) -> str:
 def render(recipe_path: Path, out: Path, profile: str | None = None) -> list[Path]:
     cfg = load(recipe_path)
     if profile:
-        cfg = deep_merge(cfg, cfg.get("profiles", {}).get(profile, {}))
+        selected = cfg.get("profiles", {}).get(profile)
+        if selected is None:
+            raise ValueError(f"unknown profile: {profile}")
+        cfg = dict(cfg)
+        cfg["common"] = deep_merge(cfg.get("common", {}), selected.get("common", {}))
+        for section in ("env", "args", "prepend", "defaults"):
+            if section in selected:
+                cfg["common"][section] = deep_merge(
+                    cfg["common"].get(section, {}), selected[section]
+                )
+        cfg["ucx"] = deep_merge(cfg.get("ucx", {}), selected.get("ucx", {}))
+        cfg["layout"] = deep_merge(cfg.get("layout", {}), selected.get("layout", {}))
     instances = cfg.get("instances", {})
     if not instances: raise ValueError("recipe has no instances")
     out.mkdir(parents=True, exist_ok=True)
