@@ -1,0 +1,42 @@
+common:
+  env:
+    VLLM_USE_V2_MODEL_RUNNER: 1
+  args:
+    max-num-batched-tokens: 8192
+    enable-prefix-caching: false
+profiles:
+  apc:
+    args: {enable-prefix-caching: true}
+  no-apc:
+    args: {enable-prefix-caching: false}
+ucx:
+  env:
+    UCX_IB_NUM_PATHS: 2
+    UCX_MAX_RNDV_LANES: 2
+    UCX_RNDV_THRESH: 512
+    UCX_PROTO_ENABLE: n
+    UCX_RNDV_SCHEME: put_zcopy
+    UCX_TLS: rc_verbs,tcp,self
+    UCX_NET_DEVICES: 'rocep67s0f0:1,enp67s0f0np0'
+  args:
+    host: 0.0.0.0
+    pipeline-parallel-size: 1
+    trust-remote-code: true
+layout:
+  deployment:
+    scene: lwd_cluster
+    data_plane_comm: host
+    data_plane_host: {deployment: in_process}
+  qos:
+    data_plane: {traffic_class: 108, sl: 3}
+    ctrl_plane: {dscp: 46}
+  feature_ctrl:
+    enable_early_recv: false
+    scramble: {enable: false, device_id: null, custom_factor: null}
+  edges:
+    - id: 0
+      dp: [{dp_idx: 0, addr: 194.32.1.2}]
+  clouds:
+    - id: 0
+      dp: [{dp_idx: 0, addr: 189.32.1.2, ctrl_port: 5550, data_port: 5700}]
+  instance_links: [{edge: 0, cloud: 0}]
