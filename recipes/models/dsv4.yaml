@@ -1,0 +1,38 @@
+common:
+  model: /weight/DeepSeek-V4-Flash-w8a8-mtp
+  defaults: {VLLM_LOGGING_LEVEL: INFO, VLLM_LWD_LOG_LEVEL: INFO, VLLM_ENGINE_READY_TIMEOUT_S: 1800}
+  env:
+    PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+    ACL_OP_INIT_MODE: 1
+    OMP_PROC_BIND: 'false'
+    OMP_NUM_THREADS: 10
+    USE_MULTI_GROUPS_KV_CACHE: 1
+    TASK_QUEUE_ENABLE: 1
+    HCCL_BUFFSIZE: 1024
+    USE_MULTI_BLOCK_POOL: 1
+  args:
+    enable-prefix-caching: false
+    host: 0.0.0.0
+    max-model-len: 133120
+    max-num-batched-tokens: 8192
+    served-model-name: dsv4
+    gpu-memory-utilization: 0.90
+    max-num-seqs: 120
+    quantization: ascend
+    block-size: 128
+    enable-expert-parallel: true
+    enable-chunked-prefill: true
+    attention_config: {indexer_kv_dtype: int8}
+    tokenizer-mode: deepseek_v4
+    reasoning-parser: deepseek_v4
+    async-scheduling: true
+    tool-call-parser: deepseek_v4
+    enable-auto-tool-choice: true
+    trust-remote-code: true
+    compilation-config: {cudagraph_mode: FULL_DECODE_ONLY}
+    additional-config: {enable_cpu_binding: true, ascend_compilation_config: {enable_npugraph_ex: false, enable_static_kernel: false}, multistream_overlap_shared_expert: false}
+instances:
+  cloud:
+    role: cloud
+    env: {HCCL_OP_EXPANSION_MODE: AIV, VLLM_ASCEND_ENABLE_FLASHCOMM1: 1}
+    args: {speculative-config: {num_speculative_tokens: 1, method: mtp}}

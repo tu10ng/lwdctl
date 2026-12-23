@@ -1,50 +1,16 @@
+extends: [models/glm53.yaml, hosts/cloud-232.yaml]
 mode: centralized
 common:
-  model: /weight/GLM-5.3-Flash-w8a8
-  defaults: {NIC_NAME: enp162s0f0, VLLM_ENGINE_READY_TIMEOUT_S: 1800}
   env:
-    VLLM_USE_V2_MODEL_RUNNER: 1
-    VLLM_HOST_IP: 51.232.0.2
     GLOO_SOCKET_IFNAME: '@NIC_NAME'
-    HCCL_OP_EXPANSION_MODE: AIV
-    HCCL_TRANSFER_TIMEOUT: 600
-    HCCL_EXEC_TIMEOUT: 3600
-    HCCL_CONNECT_TIMEOUT: 3600
-    OMP_PROC_BIND: 'false'
-    OMP_NUM_THREADS: 1
-    HCCL_BUFFSIZE: 200
-    PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
-    TASK_QUEUE_ENABLE: 1
-    CODEBASE_DIR: /vllm-workspace
-    PYTHONPATH: '${CODEBASE_DIR}/vllm-ascend:${CODEBASE_DIR}/vllm:${PYTHONPATH}'
-  prepend:
-    LD_PRELOAD: /usr/lib/aarch64-linux-gnu/libjemalloc.so.2
-    LD_LIBRARY_PATH: /home/nightshift/ucx/ucx/lib
   args:
-    host: 0.0.0.0
     enable-prefix-caching: false
-    async-scheduling: true
-    seed: 1024
-    enable-expert-parallel: true
     safetensors-load-strategy: prefetch
-    data-parallel-size: 1
-    pipeline-parallel-size: 1
-    served-model-name: glm53flash
-    max-num-seqs: 40
-    max-model-len: 133100
-    max-num-batched-tokens: 8192
-    trust-remote-code: true
-    gpu-memory-utilization: 0.92
-    quantization: ascend
-    kv-cache-dtype: int8
-    mamba-ssm-cache-dtype: bfloat16
-    limit-mm-per-prompt: {image: 1, video: 0}
-    compilation-config: {cudagraph_mode: FULL_DECODE_ONLY}
-    speculative-config: {num_speculative_tokens: 5, method: deepseek_mtp, enforce_eager: false}
-    additional-config: {multistream_overlap_shared_expert: true}
+    enable-auto-tool-choice: null
+    tool-call-parser: null
+    reasoning-parser: null
 instances:
   cloud:
-    role: cloud
     defaults: {API_PORT: 9725, CLOUD_DEVICES: '0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15'}
     env: {ASCEND_RT_VISIBLE_DEVICES: '@CLOUD_DEVICES'}
     args: {port: '@API_PORT', tensor-parallel-size: 16}

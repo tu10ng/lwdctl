@@ -1,0 +1,4 @@
+extends: ../glm53.yaml
+instances:
+  cloud:
+    args: {speculative-config: null}

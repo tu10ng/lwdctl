@@ -1,0 +1,3 @@
+extends: ../dsv4.yaml
+common:
+  args: {max-num-seqs: 8, max-num-batched-tokens: 4096}

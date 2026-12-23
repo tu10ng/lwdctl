@@ -11,6 +11,8 @@ from typing import Any
 
 import yaml
 
+from lwdctl.versions import TARGETS, manifest_for
+
 
 def unique_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode) -> dict[str, Any]:
     mapping: dict[str, Any] = {}
@@ -41,18 +43,37 @@ def deep_merge(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def remove_nulls(target: dict[str, Any], overrides: dict[str, Any]) -> None:
+    for key, value in overrides.items():
+        if value is None:
+            target.pop(key, None)
+        elif isinstance(value, dict) and isinstance(target.get(key), dict):
+            remove_nulls(target[key], value)
+
+
 def load(path: Path, seen: set[Path] | None = None) -> dict[str, Any]:
     seen = seen or set()
     path = path.resolve()
     if path in seen:
         raise ValueError(f"recipe inheritance cycle: {path}")
-    data = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueSafeLoader) or {}
-    parent = data.pop("extends", None)
-    if not parent:
+    data = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueSafeLoader)
+    if not isinstance(data, dict):
+        raise TypeError(f"expected a recipe mapping: {path}")
+    if "extends" not in data:
         return data
-    base = load(path.parent / parent, seen | {path})
+    parents = data.pop("extends")
+    if isinstance(parents, str):
+        parents = [parents]
+    if not isinstance(parents, list) or not parents:
+        raise ValueError(f"extends requires a path or non-empty list: {path}")
+    base: dict[str, Any] = {}
+    for parent in parents:
+        if not isinstance(parent, str) or not parent.strip():
+            raise ValueError(f"invalid parent recipe path in {path}: {parent!r}")
+        base = deep_merge(base, load(path.parent / parent, seen | {path}))
     replace_instances = data.pop("replace_instances", False)
     merged = deep_merge(base, data)
+    remove_nulls(merged, data)
     if replace_instances:
         merged["instances"] = data.get("instances", {})
         for section in ("common", "ucx"):
@@ -101,6 +122,7 @@ def prepare(recipe_path: Path, profile: str | None = None) -> dict[str, Any]:
         if selected is None:
             raise ValueError(f"unknown profile: {profile}")
         cfg = dict(cfg)
+        cfg.pop("profiles", None)
         cfg["common"] = deep_merge(cfg.get("common", {}), selected.get("common", {}))
         for section in ("env", "args", "prepend", "defaults"):
             if section in selected:
@@ -109,6 +131,18 @@ def prepare(recipe_path: Path, profile: str | None = None) -> dict[str, Any]:
                 )
         cfg["ucx"] = deep_merge(cfg.get("ucx", {}), selected.get("ucx", {}))
         cfg["layout"] = deep_merge(cfg.get("layout", {}), selected.get("layout", {}))
+    def contains_null(value: Any) -> bool:
+        if value is None:
+            return True
+        if isinstance(value, dict):
+            return any(contains_null(item) for item in value.values())
+        if isinstance(value, list):
+            return any(contains_null(item) for item in value)
+        return False
+
+    for profile_spec in cfg.get("profiles", {}).values():
+        if contains_null(profile_spec):
+            raise ValueError("null is only valid to remove an inherited recipe value")
     mode = cfg.get("mode", "lwd")
     if mode not in ("lwd", "centralized"):
         raise ValueError(f"unsupported deployment mode: {mode}")
@@ -173,8 +207,13 @@ def prepare(recipe_path: Path, profile: str | None = None) -> dict[str, Any]:
     return cfg
 
 
-def render(recipe_path: Path, out: Path, profile: str | None = None) -> list[Path]:
+def render(recipe_path: Path, out: Path, profile: str | None = None, **versions: Any) -> list[Path]:
     cfg = prepare(recipe_path, profile)
+    manifest = manifest_for(cfg, recipe_path, profile, **versions)
+    return _render(cfg, out, manifest)
+
+
+def _render(cfg: dict[str, Any], out: Path, manifest: dict[str, Any]) -> list[Path]:
     mode = cfg.get("mode", "lwd")
     instances = cfg["instances"]
     out.mkdir(parents=True, exist_ok=True)
@@ -258,6 +297,9 @@ def render(recipe_path: Path, out: Path, profile: str | None = None) -> list[Pat
         target.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
         target.chmod(0o755)
         generated.append(target)
+    (out / "manifest.yaml").write_text(
+        yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8", newline="\n"
+    )
     return generated
 
 
@@ -269,18 +311,31 @@ def main() -> int:
         x.add_argument("recipe")
         x.add_argument("-o", "--output", default="dist")
         x.add_argument("--profile")
+        x.add_argument("--target", choices=TARGETS, help="default Git refs for both repos")
+        x.add_argument("--vllm-ref", help="vllm branch, tag or commit")
+        x.add_argument("--ascend-ref", help="vllm-ascend branch, tag or commit")
+        x.add_argument("--vllm-repo", type=Path, help="local repo (default: ../vllm)")
+        x.add_argument("--ascend-repo", type=Path, help="local repo (default: ../vllm-ascend)")
     args = p.parse_args()
     try:
-        if args.cmd != "generate":
-            cfg = prepare(Path(args.recipe), args.profile)
+        recipe = Path(args.recipe)
+        cfg = prepare(recipe, args.profile)
+        manifest = manifest_for(
+            cfg, recipe, args.profile, target=args.target,
+            vllm_ref=args.vllm_ref, ascend_ref=args.ascend_ref,
+            vllm_repo=args.vllm_repo, ascend_repo=args.ascend_repo,
+        )
         if args.cmd == "validate":
-            print(
-                json.dumps({"valid": True, "instances": list(cfg.get("instances", {}))})
-            )
+            result = {"valid": True, "instances": list(cfg["instances"])}
+            if manifest["sources"]:
+                result["manifest"] = manifest
+            print(json.dumps(result))
         elif args.cmd == "inspect":
+            if manifest["sources"]:
+                cfg = {"manifest": manifest, "config": cfg}
             print(yaml.safe_dump(cfg, sort_keys=False))
         else:
-            files = render(Path(args.recipe), Path(args.output), args.profile)
+            files = _render(cfg, Path(args.output), manifest)
             print(
                 json.dumps({"generated": [str(x) for x in files]}, ensure_ascii=False)
             )

@@ -1,0 +1,20 @@
+extends: cloud-232.yaml
+layout:
+  edges:
+    - id: 0
+      dp: [{dp_idx: 0, addr: &edge_ip 18.32.1.2}]
+  clouds:
+    - id: 0
+      dp: [{dp_idx: 0, addr: 51.232.0.2, ctrl_port: 5558, data_port: 5560}]
+common:
+  args: {master-addr: *edge_ip}
+instances:
+  edge:
+    role: edge
+    env: {VLLM_HOST_IP: *edge_ip, ASCEND_RT_VISIBLE_DEVICES: 0, UCX_NET_DEVICES: 'rocep67s0f0:1,enp67s0f0np0'}
+    args: {tensor-parallel-size: 1, compilation-config: {cudagraph_mode: NONE}}
+  cloud:
+    env:
+      TP_SOCKET_IFNAME: '@NIC_NAME'
+      UCX_NET_DEVICES: 'rocep162s0f0:1,enp162s0f0'
+    prepend: {LD_LIBRARY_PATH: /home/nightshift/rdma:/home/a00954194/ucx/ucx/lib}

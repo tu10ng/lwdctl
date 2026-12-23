@@ -1,0 +1,41 @@
+common:
+  model: /weight/GLM-5.3-Flash-w8a8
+  defaults: {VLLM_ENGINE_READY_TIMEOUT_S: 1800}
+  env:
+    VLLM_USE_V2_MODEL_RUNNER: 1
+    HCCL_OP_EXPANSION_MODE: AIV
+    HCCL_TRANSFER_TIMEOUT: 600
+    HCCL_EXEC_TIMEOUT: 3600
+    HCCL_CONNECT_TIMEOUT: 3600
+    OMP_PROC_BIND: 'false'
+    OMP_NUM_THREADS: 1
+    HCCL_BUFFSIZE: 200
+    PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
+    TASK_QUEUE_ENABLE: 1
+  args:
+    enable-prefix-caching: false
+    host: 0.0.0.0
+    data-parallel-size: 1
+    pipeline-parallel-size: 1
+    async-scheduling: true
+    seed: 1024
+    enable-expert-parallel: true
+    served-model-name: glm53flash
+    tool-call-parser: glm47
+    reasoning-parser: glm47
+    enable-auto-tool-choice: true
+    max-num-seqs: 40
+    max-model-len: 133100
+    max-num-batched-tokens: 8192
+    trust-remote-code: true
+    gpu-memory-utilization: 0.92
+    quantization: ascend
+    kv-cache-dtype: int8
+    mamba-ssm-cache-dtype: bfloat16
+    limit-mm-per-prompt: {image: 1, video: 0}
+    compilation-config: {cudagraph_mode: FULL_DECODE_ONLY}
+    additional-config: {multistream_overlap_shared_expert: true}
+instances:
+  cloud:
+    role: cloud
+    args: {speculative-config: {num_speculative_tokens: 5, method: deepseek_mtp, enforce_eager: false}}

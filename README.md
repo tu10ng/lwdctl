@@ -20,6 +20,21 @@ The DSV4 LWD scripts include three host-wide sysctl settings. They are **off by 
 
 `validate` checks the selected profile, duplicate YAML keys, deployment counts and selected argument constraints. It does not load the installed vLLM or probe network devices. Check each generated script separately with `for s in dist/*/start_*.sh; do bash -n "$s" || exit 1; done`.
 
+## Target revisions
+
+```bash
+uv run lwdctl generate recipes/dsv4.yaml --target main --profile apc -o dist/main
+uv run lwdctl generate recipes/dsv4.yaml --target v032 -o dist/v032
+uv run lwdctl inspect recipes/dsv4.yaml --vllm-ref 0c34d33ed5 --ascend-ref 4388c8589
+uv run lwdctl validate recipes/dsv4.yaml --target v032 --ascend-ref HEAD
+```
+
+`main` and `v032` select local `origin/main` and `origin/releases/v0.32.0` respectively in both repositories. A per-repo branch, tag or SHA overrides the preset. Without a preset supply both refs or neither. Paths default to `../vllm` and `../vllm-ascend` relative to the working directory; override with `--vllm-repo` and `--ascend-repo`. Update local refs yourself if needed. No checkout or fetch is requested; uncommitted edits are not included.
+
+Each generation writes `manifest.yaml` with the preset, effective refs, full commits, profile and detected capabilities. Without refs or a preset it records `unlocked` and requires no Git repositories. With revisions, `inspect` returns `manifest` and `config`; `validate` includes the manifest in its JSON. Use separate output directories for different bundles.
+
+For LWD, the first check reads `LwdInstance` from the selected vLLM commit. If the topology schema cannot be identified, generation stops. Omit `prefill_context_parallel_size` on revisions without the field. Values above 1 require a device cloud and divisible DP rank counts. The Ascend ref is recorded, not checked for runtime PCP support. This does not verify the installed software, full topology, or model compatibility.
+
 ## Recipe model
 
 - `mode: lwd` (default): one script per edge/cloud instance plus `topology.yaml` and `lwd_config`.

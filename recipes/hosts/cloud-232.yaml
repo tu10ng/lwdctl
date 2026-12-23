@@ -1,0 +1,14 @@
+common:
+  defaults: {NIC_NAME: enp162s0f0}
+  env:
+    CODEBASE_DIR: /vllm-workspace
+    PYTHONPATH: '${CODEBASE_DIR}/vllm-ascend:${CODEBASE_DIR}/vllm:${PYTHONPATH}'
+  prepend:
+    LD_LIBRARY_PATH: /home/nightshift/ucx/ucx/lib
+    LD_PRELOAD: /usr/lib/aarch64-linux-gnu/libjemalloc.so.2
+instances:
+  cloud:
+    env:
+      ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15'
+      VLLM_HOST_IP: 51.232.0.2
+    args: {tensor-parallel-size: 16}

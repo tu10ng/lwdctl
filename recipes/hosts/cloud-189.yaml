@@ -1,0 +1,12 @@
+common:
+  defaults: {NIC_NAME: enp189s0f0}
+  prepend:
+    LD_PRELOAD: /usr/local/Ascend/cann-9.2.1/aarch64-linux/lib64/libjemalloc.so
+    LD_LIBRARY_PATH: /home/a00954194/ucx/ucx/lib
+instances:
+  cloud:
+    env:
+      VLLM_HOST_IP: 189.32.1.2
+      ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7'
+      HCCL_SOCKET_IFNAME: '@NIC_NAME'
+    args: {tensor-parallel-size: 8}
