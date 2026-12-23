@@ -157,6 +157,13 @@ def prepare(recipe_path: Path, profile: str | None = None) -> dict[str, Any]:
             for k, v in merged.get("args", {}).items()
             if v is not None
         }
+        loader = args.get("model-loader-extra-config", {})
+        if not isinstance(loader, dict):
+            raise yaml.YAMLError("model-loader-extra-config must be a mapping")
+        if loader.get("enable_multithread_load") and args.get(
+            "safetensors-load-strategy"
+        ) not in (None, "lazy"):
+            raise ValueError("enable_multithread_load requires lazy safetensors loading")
         if args.get("enable-auto-tool-choice") and not args.get("tool-call-parser"):
             raise ValueError("enable-auto-tool-choice requires tool-call-parser")
         if spec["role"] == "edge" and "speculative-config" in args:

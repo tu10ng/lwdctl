@@ -1,7 +1,7 @@
 mode: centralized
 common:
   model: /weight/GLM-5.3-Flash-w8a8
-  defaults: {NIC_NAME: enp162s0f0, VLLM_LOGGING_LEVEL: DEBUG, VLLM_ENGINE_READY_TIMEOUT_S: 1800}
+  defaults: {NIC_NAME: enp162s0f0, VLLM_ENGINE_READY_TIMEOUT_S: 1800}
   env:
     VLLM_USE_V2_MODEL_RUNNER: 1
     VLLM_HOST_IP: 51.232.0.2

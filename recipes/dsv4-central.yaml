@@ -6,10 +6,12 @@ common:
     VLLM_HOST_IP: 189.32.1.2
     GLOO_SOCKET_IFNAME: enp189s0f0
     HCCL_SOCKET_IFNAME: enp189s0f0
+    TP_SOCKET_IFNAME: '@HCCL_SOCKET_IFNAME'
+    HCCL_IF_IP: '@VLLM_HOST_IP'
     PYTORCH_NPU_ALLOC_CONF: expandable_segments:True
     ACL_OP_INIT_MODE: 1
     OMP_PROC_BIND: 'false'
-    OMP_NUM_THREADS: 1
+    OMP_NUM_THREADS: 10
     VLLM_ASCEND_ENABLE_FLASHCOMM1: 1
     USE_MULTI_GROUPS_KV_CACHE: 1
     TASK_QUEUE_ENABLE: 1
@@ -26,7 +28,7 @@ common:
     data-parallel-size: 1
     enable-prefix-caching: false
     tensor-parallel-size: 8
-    safetensors-load-strategy: prefetch
+    model-loader-extra-config: {enable_multithread_load: true, num_threads: 128}
     max-model-len: 133120
     max-num-batched-tokens: 8192
     served-model-name: dsv4
@@ -49,5 +51,5 @@ common:
 instances:
   cloud:
     role: cloud
-    defaults: {VLLM_LOGGING_LEVEL: INFO, VLLM_ENGINE_READY_TIMEOUT_S: 1800}
+    defaults: {VLLM_LOGGING_LEVEL: INFO, VLLM_LWD_LOG_LEVEL: INFO, VLLM_ENGINE_READY_TIMEOUT_S: 1800}
     env: {ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7'}

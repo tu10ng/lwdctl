@@ -19,7 +19,7 @@ layout:
   instance_links: [{edge: 0, cloud: 0}]
 common:
   model: /weight/GLM-5.3-Flash-w8a8
-  defaults: {NIC_NAME: enp162s0f0, VLLM_LOGGING_LEVEL: DEBUG, VLLM_LWD_LOG_LEVEL: DEBUG, VLLM_ENGINE_READY_TIMEOUT_S: 1800}
+  defaults: {NIC_NAME: enp162s0f0, VLLM_LOGGING_LEVEL: INFO, VLLM_LWD_LOG_LEVEL: INFO, VLLM_ENGINE_READY_TIMEOUT_S: 1800}
   env:
     VLLM_HOST_IP: 51.232.0.2
     GLOO_SOCKET_IFNAME: lo
@@ -73,6 +73,7 @@ instances:
     env:
       VLLM_HOST_IP: 51.232.0.2
       ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15'
+      TP_SOCKET_IFNAME: '@NIC_NAME'
       UCX_NET_DEVICES: 'rocep162s0f0:1,enp162s0f0'
     prepend:
       LD_LIBRARY_PATH: /home/nightshift/rdma:/home/a00954194/ucx/ucx/lib
