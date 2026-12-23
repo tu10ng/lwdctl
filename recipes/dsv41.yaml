@@ -1,44 +1,9 @@
-extends: base.yaml
+extends: [base.yaml, models/dsv41.yaml]
 common:
-  defaults: {VLLM_LOGGING_LEVEL: INFO, VLLM_ENGINE_READY_TIMEOUT_S: 3600}
-  env:
-    GLOO_SOCKET_IFNAME: '@NIC_NAME'
-    TP_SOCKET_IFNAME: '@NIC_NAME'
-    HCCL_SOCKET_IFNAME: '@NIC_NAME'
-    HCCL_IF_IP: '@VLLM_HOST_IP'
-    VLLM_LWD_LOG_LEVEL: INFO
-  args:
-    port: 9725
-    master-port: 29601
-    served-model-name: dsv41
-    max-model-len: 1048576
-    max-num-seqs: 128
-    gpu-memory-utilization: 0.90
-    block-size: 128
-    tokenizer-mode: deepseek_v41
-    reasoning-parser: deepseek_v41
-    tool-call-parser: deepseek_v41
-    enable-auto-tool-choice: true
-    safetensors-load-strategy: lazy
-    quantization: ascend
-    additional-config: {enable_cpu_binding: true}
-ucx:
-  args: {pipeline-parallel-size: null}
+  env: {VLLM_LWD_LOG_LEVEL: INFO}
 instances:
   edge:
     role: edge
     model: /weight/DeepSeek-V4.1-Flash-1017-w4a8
     args:
       compilation-config: {cudagraph_mode: NONE}
-  cloud:
-    role: cloud
-    model: /home/nightshift/weights/DeepSeek-V4.1-Flash-1017-w4a8
-    args:
-      enable-expert-parallel: true
-      model-loader-extra-config: {enable_multithread_load: true, num_threads: 128}
-      speculative-config: {method: dspark, num_speculative_tokens: 5, enforce_eager: true}
-      compilation-config: {cudagraph_mode: FULL_DECODE_ONLY}
-      additional-config:
-        enable_flashcomm1: true
-        enable_shared_expert_dp: true
-        ascend_compilation_config: {enable_npugraph_ex: false, enable_static_kernel: false}

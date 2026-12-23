@@ -27,6 +27,7 @@ def add_options(parser: ArgumentParser) -> None:
         help="dynamic edge: allowed cloud candidates (repeatable)",
     )
     placement.add_argument("--hosts", help="edge IDs-cloud IDs, e.g. 194,18-189,232")
+    parser.add_argument("--data-plane", choices=("host", "device"))
     parser.add_argument("--scene", choices=("lwd_cluster", "edge_share"))
     parser.add_argument("--cloud-tp", type=int)
     parser.add_argument("--cloud-dp", type=int)
@@ -127,6 +128,7 @@ class Choices:
     dynamic: str | None = None
     name: str | None = None
     cloud_cidrs: tuple[str, ...] = ()
+    data_plane: str | None = None
 
     def apply(self, cfg: dict, loader: type) -> None:
         central = cfg.get("mode") == "centralized"
@@ -137,6 +139,10 @@ class Choices:
                 plan.setdefault("discovery", {})["cloud_cidrs"] = list(self.cloud_cidrs)
         elif self.name or self.cloud_cidrs:
             raise ValueError("--name and --cloud-cidr require --dynamic")
+        if self.data_plane:
+            if central:
+                raise ValueError("--data-plane is LWD-only")
+            cfg["deployment"]["data_plane_comm"] = self.data_plane
         if self.scene:
             if central:
                 raise ValueError("--scene is LWD-only")
@@ -172,10 +178,23 @@ class Choices:
             for key in ("tensor-parallel-size", "data-parallel-size"):
                 if key in cfg["common"].get("args", {}):
                     args.setdefault(key, cfg["common"]["args"].pop(key))
-            cloud_parallel(cloud, args, "tensor-parallel-size", "data-parallel-size")
+            cloud_parallel(
+                cloud,
+                args,
+                "tensor-parallel-size",
+                "data-parallel-size",
+                sizes=cfg.get("cloud_tp_sizes"),
+            )
 
 
-def cloud_parallel(cloud: dict, node: dict, tp: str = "tp", dp: str = "dp") -> None:
+def cloud_parallel(
+    cloud: dict,
+    node: dict,
+    tp: str = "tp",
+    dp: str = "dp",
+    *,
+    sizes: list[int] | None = None,
+) -> None:
     visible = cloud.get("env", {}).get("ASCEND_RT_VISIBLE_DEVICES")
     if visible == "@CLOUD_DEVICES":
         visible = cloud.get("defaults", {}).get("CLOUD_DEVICES")
@@ -192,5 +211,9 @@ def cloud_parallel(cloud: dict, node: dict, tp: str = "tp", dp: str = "dp") -> N
                 f"{count} devices cannot be split evenly across DP={size}; specify --cloud-tp"
             )
         node[tp] = count // size
+        if sizes:
+            node[tp] = max((n for n in sizes if n <= node[tp]), default=0)
+    if sizes and node[tp] not in sizes:
+        raise ValueError(f"cloud TP must be one of {sizes} for this model")
     if type(node[tp]) is not int or node[tp] < 1 or node[tp] * size > count:
         raise ValueError(f"cloud TP x DP must fit {count} visible devices")

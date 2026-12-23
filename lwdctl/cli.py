@@ -13,7 +13,7 @@ from typing import Any
 import yaml
 
 from lwdctl.choices import Choices, add_options, cloud_parallel, host_files, recipe_file
-from lwdctl.topology import check_host, compile_host
+from lwdctl.topology import check_launch, compile_topology
 from lwdctl.versions import TARGETS, adapt_layout, manifest_for
 
 DEFAULT_CHOICES = Choices()
@@ -126,6 +126,7 @@ def _expand_hosts(cfg: dict, files: dict, common: dict) -> None:
     if set(templates) != {"edge", "cloud"}:
         raise ValueError("expected edge and cloud role templates")
     network = cfg.pop("launch_network", None)
+    device = plan.get("data_plane_comm") == "device"
     instances = {}
     for role in files or ("edge", "cloud"):
         template = templates[role]
@@ -144,7 +145,14 @@ def _expand_hosts(cfg: dict, files: dict, common: dict) -> None:
                 machine = load(files[role][index])
                 base = machine["instances"][role]
                 node.setdefault("host", base["env"]["VLLM_HOST_IP"])
-                network_settings = machine.get("launch_networks", {}).get(network, {})
+                network_settings = dict(
+                    machine.get("launch_networks", {}).get(network, {})
+                )
+                network_ucx = network_settings.pop("ucx", {})
+                if not device:
+                    base = deep_merge(
+                        base, deep_merge(machine.get("ucx", {}), network_ucx)
+                    )
                 base = deep_merge(base, machine.get("lwd", {}))
                 base = deep_merge(base, network_settings)
                 spec = deep_merge(spec, deep_merge(machine.get("common", {}), common))
@@ -166,7 +174,7 @@ def _expand_hosts(cfg: dict, files: dict, common: dict) -> None:
                 raise ValueError(f"invalid launch template for {role} {index}")
             spec = deepcopy(deep_merge(spec, override))
             remove_nulls(spec, override)
-            if files:
+            if files and not device:
                 master = spec["env"]["VLLM_HOST_IP"]
                 if (
                     role == "cloud"
@@ -178,8 +186,8 @@ def _expand_hosts(cfg: dict, files: dict, common: dict) -> None:
                 spec.setdefault("args", {}).setdefault("master-addr", master)
                 if "MASTER_ADDR" in spec["env"]:
                     spec["env"]["MASTER_ADDR"] = spec["args"]["master-addr"]
-                if role == "cloud":
-                    cloud_parallel(spec, node)
+            if files and role == "cloud":
+                cloud_parallel(spec, node, sizes=cfg.get("cloud_tp_sizes"))
             name = role if len(nodes) == 1 else f"{role}_{index}"
             instances[name] = spec
     cfg["instances"] = instances
@@ -267,12 +275,14 @@ def prepare(
     choices.apply(cfg, UniqueSafeLoader)
     if mode not in ("lwd", "centralized"):
         raise ValueError(f"unsupported deployment mode: {mode}")
+    if mode == "lwd" and cfg["deployment"].get("data_plane_comm") == "device":
+        cfg.pop("ucx", None)
     common = deep_merge(
         cfg.get("common", {}), cfg.get("ucx", {}) if mode == "lwd" else {}
     )
     if mode == "lwd":
         _expand_hosts(cfg, files, common)
-        compile_host(cfg, common, dynamic=bool(choices.dynamic))
+        compile_topology(cfg, common, dynamic=bool(choices.dynamic))
         layout = cfg["layout"]
     instances = cfg.get("instances", {})
     if not instances:
@@ -293,6 +303,16 @@ def prepare(
         if unknown or spec.get("role") not in ("edge", "cloud"):
             raise ValueError(
                 f"invalid instance {name}: check role and fields {sorted(unknown)}"
+            )
+        if (
+            spec["role"] == "cloud"
+            and cfg.get("share_engram_on_dp")
+            and spec.get("args", {}).get("data-parallel-size", 1) > 1
+            and "dp_shared_memory"
+            not in common.get("args", {}).get("engram-config", {})
+        ):
+            spec["args"].setdefault("engram-config", {}).setdefault(
+                "dp_shared_memory", True
             )
         merged = deep_merge(common, spec)
         if not merged.get("model"):
@@ -318,7 +338,7 @@ def prepare(
         if "lwd_config" in args.get("additional-config", {}):
             raise ValueError("lwd_config is managed by lwdctl")
     if mode == "lwd":
-        check_host(layout, instances, common)
+        check_launch(layout, instances, common)
     return cfg
 
 
@@ -338,6 +358,8 @@ def _resolve_bundle(
                 cloud_tp=args["tensor-parallel-size"],
                 cloud_dp=args["data-parallel-size"],
             )
+        if "layout" in cfg:
+            manifest["data_plane_comm"] = cfg["layout"]["deployment"]["data_plane_comm"]
         if choices.dynamic:
             manifest["member"] = cfg["layout"]["name"]
         if len(cfg["instances"]) > 2:
@@ -491,6 +513,7 @@ def main() -> int:
             args.early_recv,
             tuple(args.overrides),
             scene=args.scene,
+            data_plane=args.data_plane,
             dynamic=args.dynamic,
             name=args.name,
             cloud_cidrs=tuple(args.cloud_cidr or ()),
@@ -542,6 +565,12 @@ def main() -> int:
                 == "edge_share"
             ):
                 out /= "edge_share"
+            if (
+                args.output is None
+                and cfg.get("layout", {}).get("deployment", {}).get("data_plane_comm")
+                == "device"
+            ):
+                out /= "device"
             files = _render(cfg, out, manifest)
             print(
                 json.dumps({"generated": [str(x) for x in files]}, ensure_ascii=False)

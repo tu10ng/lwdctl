@@ -1,4 +1,4 @@
-"""Compile host deployments into matching launch arguments and DP endpoints."""
+"""Compile LWD deployments into matching launch arguments and DP endpoints."""
 
 import re
 from copy import deepcopy
@@ -96,14 +96,22 @@ def _share_edge(cfg: dict, count: int) -> None:
 
 
 def _listeners(
-    plan: dict, count: int, *, coordinated: bool, dynamic: bool = False
+    plan: dict,
+    count: int,
+    *,
+    coordinated: bool,
+    dynamic: bool = False,
+    device: bool = False,
 ) -> dict:
     ctrl = _positive(plan.get("ctrl_port", 5558), "ctrl_port")
-    data = _positive(plan.get("data_port", ctrl + max(count, 2)), "data_port")
-    bases = {"ctrl_port": ctrl, "data_port": data}
+    bases = {"ctrl_port": ctrl}
+    if not device:
+        bases["data_port"] = _positive(
+            plan.get("data_port", ctrl + max(count, 2)), "data_port"
+        )
     if coordinated:
         bases["coord_port"] = _positive(
-            plan.get("coord_port", 18000 if dynamic else max(ctrl, data) + count),
+            plan.get("coord_port", 18000 if dynamic else max(bases.values()) + count),
             "coord_port",
         )
     elif "coord_port" in plan:
@@ -175,7 +183,7 @@ def _endpoints(addr: str, count: int, bases: dict) -> list[dict]:
     ]
 
 
-def compile_host(cfg: dict, common: dict, *, dynamic: bool = False) -> None:
+def compile_topology(cfg: dict, common: dict, *, dynamic: bool = False) -> None:
     plan = cfg["deployment"]
     keys = {
         "scene",
@@ -197,22 +205,31 @@ def compile_host(cfg: dict, common: dict, *, dynamic: bool = False) -> None:
     if "cloud" in cfg["instances"] or not dynamic:
         keys.update({"ctrl_port", "data_port", "coord_port"})
     _keys(plan, keys, "deployment")
-    if plan.get("data_plane_comm", "host") != "host":
-        raise ValueError("only host communication is supported")
+    comm = plan.get("data_plane_comm", "host")
+    if comm not in ("host", "device"):
+        raise ValueError("expected host or device data plane")
+    device = comm == "device"
+    if device and dynamic:
+        raise ValueError("dynamic membership requires host in_process")
+    if device and "data_port" in plan:
+        raise ValueError("deployment.data_port is host-only")
     scene = plan.get("scene", "lwd_cluster")
     if scene not in ("lwd_cluster", "edge_share"):
         raise ValueError("expected lwd_cluster or edge_share")
     layout = {
         "deployment": {
             "scene": scene,
-            "data_plane_comm": "host",
-            "data_plane_host": plan.get(
-                "data_plane_host", {"deployment": "in_process"}
-            ),
+            "data_plane_comm": comm,
         },
         "feature_ctrl": plan.get("feature_ctrl", {}),
     }
-    for key in ("qos", "observability", "control_plane"):
+    if not device:
+        layout["deployment"]["data_plane_host"] = plan.get(
+            "data_plane_host", {"deployment": "in_process"}
+        )
+        if "qos" in plan:
+            layout["qos"] = plan["qos"]
+    for key in ("observability", "control_plane"):
         if key in plan:
             layout[key] = plan[key]
     cfg["layout"] = layout
@@ -236,8 +253,8 @@ def compile_host(cfg: dict, common: dict, *, dynamic: bool = False) -> None:
     layout["deployment"].update(mode=0, edges_num=edges, clouds_num=clouds)
     layout["instance_links"] = links
     count = _positive(plan["clouds"][0].get("dp", 1), "cloud.dp")
-    coordinated = multi or scene == "edge_share"
-    bases = _listeners(plan, count, coordinated=coordinated)
+    coordinated = (multi and not shared) or (scene == "edge_share" and not device)
+    bases = _listeners(plan, count, coordinated=coordinated, device=device)
     layout.update(edges=[], clouds=[])
     addresses = set()
     for spec in cfg["instances"].values():
@@ -259,11 +276,55 @@ def compile_host(cfg: dict, common: dict, *, dynamic: bool = False) -> None:
             if role == "edge":
                 instance["coordination"]["placement_only"] = True
         layout[group].append(instance)
+    if device:
+        _device_world(cfg)
     if shared:
         _share_edge(cfg, clouds)
 
 
-def check_host(layout: dict, instances: dict, common: dict) -> None:
+def _device_world(cfg: dict) -> None:
+    """Assign physical ranks before duplicating any attach-only frontends."""
+    layout = cfg["layout"]
+    cursor = 0
+    master = None
+    for spec in cfg["instances"].values():
+        role = spec["role"]
+        rows = layout[role + "s"][spec["instance_id"]]["dp"]
+        args, env = spec["args"], spec["env"]
+        if any(
+            args.get(k, 1) != 1
+            for k in (
+                "prefill-context-parallel-size",
+                "prefill_context_parallel_size",
+                "pcp",
+            )
+        ):
+            raise ValueError("device rank generation currently requires PCP=1")
+        tp = args["tensor-parallel-size"]
+        for row in rows:
+            row["ranks"] = list(range(cursor, cursor + tp))
+            if role == "cloud":
+                cursor += tp
+        if role == "edge":
+            cursor += tp
+        if master is None:
+            master = (
+                args.get("master-addr", env["VLLM_HOST_IP"]),
+                args.get("master-port", 29500),
+            )
+        addr, port = master
+        if (
+            args.setdefault("master-addr", addr) != addr
+            or args.setdefault("master-port", port) != port
+        ):
+            raise ValueError("device instances must share master-addr and master-port")
+        env.update(MASTER_ADDR=addr, MASTER_PORT=port)
+        if env.get("GLOO_SOCKET_IFNAME") == "lo":
+            env["GLOO_SOCKET_IFNAME"] = "@NIC_NAME"
+    layout["deployment"]["hccl_world_size"] = cursor
+
+
+def check_launch(layout: dict, instances: dict, common: dict) -> None:
     cloud = layout["dp"] if "dp" in layout else layout["clouds"][0]["dp"]
     ports = {
         row[key]

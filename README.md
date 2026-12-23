@@ -32,7 +32,7 @@ uv run lwdctl generate glm53 --lwd --hosts 194-189 --profile apc --no-early-recv
 uv run lwdctl inspect dsv4 --set deployment.clouds.0.dp=2
 ```
 
-DSV4 and GLM53 support both modes and both pairs. Centralized uses only the cloud. The selected machine supplies device lists, NICs and library paths. A host's `model_paths` can remap a baseline model path per role. Check weights on new machines; use `--set instances.edge.model=/path` if needed. Qwen36 and DSV4.1 use the same LWD generator and support both pairs, `--cloud-tp` and `--cloud-dp`. They do not have centralized recipes. Qwen36 defaults to four visible cloud devices. An explicit YAML path never switches recipes.
+DSV4, GLM53, DSV4.1 and Qwen36 support both modes and both pairs. Centralized uses only the cloud. The selected machine supplies device lists, NICs and library paths. A host's `model_paths` can remap a baseline model path per role. Check weights on new machines; use `--set instances.edge.model=/path` if needed. Qwen36 defaults to four visible cloud devices. An explicit YAML path never switches recipes.
 
 For selectable hosts, DP defaults to 1. Without explicit TP the generator divides visible cloud devices evenly across DP; `--cloud-dp` alone recomputes TP. Explicit TP can use fewer devices. This is a placement calculation, not a model compatibility guarantee.
 
@@ -53,6 +53,25 @@ Each generation writes `manifest.yaml` with the preset, effective refs, full com
 
 For LWD, the generator reads topology dataclass fields from the selected vLLM commit. It retains or adds `deployment.mode: 0` only where required, removes obsolete null `scramble.device_id` and rejects a non-null value on revisions without that field. **Specify a target for current main/v032**: unlocked generation keeps legacy recipe fields and does not guarantee compatibility. If the topology schema cannot be identified, generation stops. Omit `prefill_context_parallel_size` on revisions without the field. Values above 1 require a device cloud and divisible DP rank counts. The Ascend ref is recorded, not checked for runtime PCP support. This does not verify the installed software, full topology, or model compatibility.
 
+## Centralized comparisons
+
+```bash
+uv run lwdctl generate dsv41 --centralized --hosts 194-189 --cloud-dp 2
+uv run lwdctl generate qwen36 --centralized --hosts 194-189
+```
+
+These local comparison recipes retain the cloud checkpoint and speculative decoding parameters (DSpark or MTP) without topology, LWD config or UCX settings. They are not upstream hardware benchmarks. Qwen36 defaults to four visible devices in both modes. For DSV4.1 the automatic cloud TP is capped at the largest fitting Engram size (1, 2, 4 or 8); on 16 devices use DP2 x TP8 or DP4 x TP4 to use all devices. Multi-DP DSV4.1 defaults to `engram-config.dp_shared_memory=true`; check shared IPC and available `/dev/shm`. DP1 does not set this flag.
+
+## Static device data plane
+
+```bash
+uv run lwdctl generate dsv4 --data-plane device --hosts 194-189 --cloud-dp 4
+uv run lwdctl generate qwen36 --data-plane device --scene edge_share --hosts 194-189,232 --cloud-dp 2
+uv run lwdctl generate glm53 --data-plane device --hosts 194,18-189,232 --cloud-dp 2
+```
+
+`--data-plane host` is the default. Device mode builds one HCCL world: physical edges first, then each cloud in selection order, then its DP and TP indices. Edge DP rows and attached frontends reuse the physical edge allocation. In the first example the edge owns rank 0 and the four cloud DPs own 1–2, 3–4, 5–6 and 7–8. Unlike host mode, the layout therefore depends on effective TP as well as DP. No host buffers, UCX configuration, host QoS or `data_port` are generated. Control listeners remain; multi-instance `lwd_cluster` also uses coordination. All scripts share the first edge launch address and master port. Verify cross-host NICs, HCCL connectivity, Gloo and master port access before launching; use role or per-node launch overrides if needed. Only static PCP=1 is generated. Dynamic membership is host-only. Default output adds a `device` subdirectory after any scene suffix.
+
 ## Static host clusters
 
 Use a top-level `deployment` for one edge and one cloud. For example, `recipes/examples/dsv4-dp4.yaml` changes only the cloud on the eight-device DSV4 host:
@@ -71,7 +90,7 @@ uv run lwdctl generate recipes/examples/dsv4-dp4.yaml --target main -o dist/dp4
 
 The edge **launches with DP 1**. Both topology lists have `cloud.dp` logical entries, with ports only on the cloud. `deployment.ctrl_port` defaults to 5558; `deployment.data_port` defaults to the control base plus `max(2, cloud.dp)`. Each range increments by one per DP. For DP4 the ports are 5558–5561 and 5562–5565. Set both bases explicitly if the machine reserves other ports. No live availability probe is performed.
 
-All models share `recipes/lwd.yaml`: `deployment.scene` defaults to `lwd_cluster`, early receive is enabled, and QoS and host settings belong to `deployment`. For the former GLM scene use `--set deployment.scene=edge_share`. For the former Qwen36/DSV4.1 settings use `--no-early-recv --set deployment.ctrl_port=5550 --set deployment.data_port=5700`. These options are model-independent. The machine may define a separate launch network; it never changes the generated transport addresses. Static host placement uses one engine per machine; shared frontends are described below. Device communication is not generated. This example checks generation, not inference on the target hardware.
+All models share `recipes/lwd.yaml`: `deployment.scene` defaults to `lwd_cluster`, early receive is enabled, and QoS and host settings belong to `deployment`. For the former GLM scene use `--set deployment.scene=edge_share`. For the former Qwen36/DSV4.1 settings use `--no-early-recv --set deployment.ctrl_port=5550 --set deployment.data_port=5700`. These options are model-independent. The machine may define a separate launch network; it never changes the generated transport addresses. Static host placement uses one engine per machine; shared frontends are described below. For HCCL use the static device option below. This example checks generation, not inference on the target hardware.
 
 ### Multiple independent machines
 
@@ -114,7 +133,7 @@ Use the local script and topology together on **that node only**. The cloud decl
 - `layout`: generated output only. Recipes supply `deployment` and `hosts`, not a complete topology.
 - `profiles`: optional named overrides such as APC on/off.
 
-Centralized starting points are `recipes/dsv4-central.yaml` and `recipes/glm53-central.yaml`; LWD bundles use `recipes/dsv4.yaml` and `recipes/glm53.yaml`.
+Each model has a `recipes/<model>-central.yaml` and a `recipes/<model>.yaml` entry point; both inherit the same cloud model settings under `recipes/models/`.
 
 Values beginning with `@` refer to a value in the same instance's defaults or environment, for example `ASCEND_RT_VISIBLE_DEVICES: '@CLOUD_DEVICES'`. Strings containing `${NAME}` are emitted as double-quoted shell values so the variable expands when the script runs.
 

@@ -4,7 +4,6 @@ common:
     CODEBASE_DIR: /vllm-workspace
     PYTHONPATH: '${CODEBASE_DIR}/vllm-ascend:${CODEBASE_DIR}/vllm:${PYTHONPATH}'
   prepend:
-    LD_LIBRARY_PATH: /home/nightshift/ucx/ucx/lib
     LD_PRELOAD: /usr/lib/aarch64-linux-gnu/libjemalloc.so.2
 instances:
   cloud:
@@ -12,5 +11,7 @@ instances:
       ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15'
       VLLM_HOST_IP: 51.232.0.2
 lwd:
-  env: {TP_SOCKET_IFNAME: '@NIC_NAME', UCX_NET_DEVICES: 'rocep162s0f0:1,enp162s0f0'}
+  env: {TP_SOCKET_IFNAME: '@NIC_NAME'}
+ucx:
+  env: {UCX_NET_DEVICES: 'rocep162s0f0:1,enp162s0f0'}
   prepend: {LD_LIBRARY_PATH: /home/nightshift/rdma:/home/a00954194/ucx/ucx/lib}

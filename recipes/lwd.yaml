@@ -2,6 +2,9 @@ common:
   env:
     VLLM_USE_V2_MODEL_RUNNER: 1
   args:
+    host: 0.0.0.0
+    pipeline-parallel-size: 1
+    trust-remote-code: true
     max-num-batched-tokens: 8192
     enable-prefix-caching: false
 profiles:
@@ -17,10 +20,6 @@ ucx:
     UCX_PROTO_ENABLE: n
     UCX_RNDV_SCHEME: put_zcopy
     UCX_TLS: rc_verbs,tcp,self
-  args:
-    host: 0.0.0.0
-    pipeline-parallel-size: 1
-    trust-remote-code: true
 deployment:
   scene: lwd_cluster
   data_plane_host: {deployment: in_process}
