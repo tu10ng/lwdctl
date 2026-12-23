@@ -70,34 +70,40 @@ def compile_host(cfg: dict, common: dict) -> None:
             "links",
             "ctrl_port",
             "data_port",
+            "feature_ctrl",
+            "qos",
+            "data_plane_host",
+            "observability",
+            "control_plane",
         },
         "deployment",
     )
-    layout = cfg.setdefault("layout", {})
-    if cfg.get("mode", "lwd") != "lwd" or "edges" in layout or "clouds" in layout:
-        raise ValueError(
-            "deployment requires lwd mode without manual layout.edges/clouds"
-        )
-    dep = layout.setdefault("deployment", {})
-    if (
-        plan.get("data_plane_comm", "host") != "host"
-        or dep.get("data_plane_comm", "host") != "host"
-        or dep.get("dynamic_membership")
-        or "hccl_world_size" in dep
-    ):
-        raise ValueError("automatic deployment supports only static host communication")
-    dep.setdefault("mode", 0)
-    dep["scene"] = plan.get("scene", dep.get("scene", "lwd_cluster"))
-    dep["data_plane_comm"] = "host"
-    dep.setdefault("data_plane_host", {"deployment": "in_process"})
-    layout.setdefault("feature_ctrl", {})
+    if plan.get("data_plane_comm", "host") != "host":
+        raise ValueError("only static host communication is supported")
+    scene = plan.get("scene", "lwd_cluster")
+    if scene not in ("lwd_cluster", "edge_share"):
+        raise ValueError("expected lwd_cluster or edge_share")
     links = [{"edge": 0, "cloud": 0}]
-    if (
-        plan.get("links", links) != links
-        or layout.get("instance_links", links) != links
-    ):
-        raise ValueError("automatic deployment requires exactly edge 0 -> cloud 0")
-    layout["instance_links"] = links
+    if plan.get("links", links) != links:
+        raise ValueError("expected edge 0 -> cloud 0")
+    layout = {
+        "deployment": {
+            "mode": 0,
+            "scene": scene,
+            "edges_num": 1,
+            "clouds_num": 1,
+            "data_plane_comm": "host",
+            "data_plane_host": plan.get(
+                "data_plane_host", {"deployment": "in_process"}
+            ),
+        },
+        "feature_ctrl": plan.get("feature_ctrl", {}),
+        "instance_links": links,
+    }
+    for key in ("qos", "observability", "control_plane"):
+        if key in plan:
+            layout[key] = plan[key]
+    cfg["layout"] = layout
     instances = cfg.setdefault("instances", {})
     for role in ("edge", "cloud"):
         if not any(spec.get("role") == role for spec in instances.values()):
@@ -108,8 +114,6 @@ def compile_host(cfg: dict, common: dict) -> None:
     edge_addr, _ = _node(plan, instances, common, "edge")
     cloud_addr, count = _node(plan, instances, common, "cloud")
     addresses = {"edge": edge_addr, "cloud": cloud_addr}
-    for group in ("edges", "clouds"):
-        dep.setdefault(group + "_num", 1)
     ctrl = _positive(plan.get("ctrl_port", 5558), "ctrl_port")
     data = _positive(plan.get("data_port", ctrl + max(count, 2)), "data_port")
     if max(ctrl, data) + count - 1 > 65535 or abs(ctrl - data) < count:
@@ -125,42 +129,8 @@ def compile_host(cfg: dict, common: dict) -> None:
 
 
 def check_host_pair(layout: dict, instances: dict, common: dict) -> None:
-    if layout["deployment"].get("data_plane_comm") != "host" or any(
-        len(layout[group]) != 1 for group in ("edges", "clouds")
-    ):
-        return
-    if sorted(spec["role"] for spec in instances.values()) != ["cloud", "edge"]:
-        raise ValueError("a host pair needs one edge and one cloud script")
-    pair = {role: layout[role + "s"][0].get("id") for role in ("edge", "cloud")}
-    if any(type(i) is not int or i < 0 for i in pair.values()):
-        raise ValueError("host instance IDs must be nonnegative integers")
-    if layout["deployment"]["scene"] == "edge_share" and any(pair.values()):
-        raise ValueError("single-pair edge_share requires edge and cloud id 0")
-    if layout.get("instance_links", [pair]) != [pair]:
-        raise ValueError(f"expected instance_links: {[pair]}")
-    cloud = layout["clouds"][0].get("dp", [])
-    edge = layout["edges"][0].get("dp", [])
-    if not cloud or len(edge) != len(cloud):
-        raise ValueError("host edge/cloud topology DP counts must match and be nonzero")
-    listeners = set()
-    for role, rows in (("edge", edge), ("cloud", cloud)):
-        if sorted(_positive_index(row.get("dp_idx")) for row in rows) != list(
-            range(len(cloud))
-        ):
-            raise ValueError(f"{role} dp_idx must be contiguous from 0")
-        for row in rows:
-            if not row.get("addr") or row.get("ranks"):
-                raise ValueError("host DP needs an address and no ranks")
-            for key in ("ctrl_port", "data_port"):
-                if role == "edge":
-                    if row.get(key) is not None:
-                        raise ValueError(f"{key} is cloud-only")
-                    continue
-                port = _positive(row.get(key), key)
-                listener = (row["addr"], port)
-                if port > 65535 or listener in listeners:
-                    raise ValueError(f"invalid or duplicate cloud listener {listener}")
-                listeners.add(listener)
+    cloud = layout["clouds"][0]["dp"]
+    ports = {row[key] for row in cloud for key in ("ctrl_port", "data_port")}
     for spec in instances.values():
         role = spec["role"]
         args = {
@@ -176,11 +146,5 @@ def check_host_pair(layout: dict, instances: dict, common: dict) -> None:
             raise ValueError("LWD requires pipeline-parallel-size=1")
         if role == "cloud":
             for key in ("port", "master-port", "data-parallel-rpc-port"):
-                if any(args.get(key) == port for _, port in listeners):
+                if args.get(key) in ports:
                     raise ValueError(f"cloud {key} conflicts with a topology listener")
-
-
-def _positive_index(value: Any) -> int:
-    if type(value) is not int or value < 0:
-        raise ValueError("dp_idx must be a nonnegative integer")
-    return value

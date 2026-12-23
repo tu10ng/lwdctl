@@ -1,34 +1,14 @@
 extends: base.yaml
-layout:
-  deployment:
-    scene: lwd_cluster
-    data_plane_comm: host
-    data_plane_host: {deployment: in_process}
-  qos:
-    data_plane: {traffic_class: 108, sl: 3}
-    ctrl_plane: {dscp: 46}
-  feature_ctrl:
-    enable_early_recv: false
-    scramble: {enable: false, device_id: null, custom_factor: null}
-  edges:
-    - id: 0
-      dp: [{dp_idx: 0, addr: 194.32.1.2}]
-  clouds:
-    - id: 0
-      dp: [{dp_idx: 0, addr: 189.32.1.2, ctrl_port: 5550, data_port: 5700}]
-  instance_links: [{edge: 0, cloud: 0}]
 common:
   defaults: {VLLM_LOGGING_LEVEL: INFO, VLLM_ENGINE_READY_TIMEOUT_S: 3600}
   env:
-    GLOO_SOCKET_IFNAME: enp189s0f0
-    TP_SOCKET_IFNAME: enp189s0f0
-    HCCL_SOCKET_IFNAME: enp189s0f0
-    MASTER_ADDR: &master 76.76.26.194
+    GLOO_SOCKET_IFNAME: '@NIC_NAME'
+    TP_SOCKET_IFNAME: '@NIC_NAME'
+    HCCL_SOCKET_IFNAME: '@NIC_NAME'
+    HCCL_IF_IP: '@VLLM_HOST_IP'
     VLLM_LWD_LOG_LEVEL: INFO
-  prepend: {LD_LIBRARY_PATH: /home/ucx/lib}
   args:
     port: 9725
-    master-addr: *master
     master-port: 29601
     served-model-name: dsv41
     max-model-len: 1048576
@@ -48,17 +28,12 @@ instances:
   edge:
     role: edge
     model: /weight/DeepSeek-V4.1-Flash-1017-w4a8
-    env: {HCCL_IF_IP: *master, ASCEND_RT_VISIBLE_DEVICES: 4}
     args:
-      data-parallel-size: 1
-      tensor-parallel-size: 1
       compilation-config: {cudagraph_mode: NONE}
   cloud:
     role: cloud
     model: /home/nightshift/weights/DeepSeek-V4.1-Flash-1017-w4a8
-    env: {HCCL_IF_IP: 76.76.26.189, ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7'}
     args:
-      tensor-parallel-size: 8
       enable-expert-parallel: true
       model-loader-extra-config: {enable_multithread_load: true, num_threads: 128}
       speculative-config: {method: dspark, num_speculative_tokens: 5, enforce_eager: true}

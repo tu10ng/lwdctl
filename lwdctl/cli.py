@@ -128,12 +128,29 @@ def prepare(
         raise ValueError(
             "mode conflicts with explicit recipe path; use a model name to switch modes"
         )
-    if choices.hosts is not None and "hosts" not in cfg:
-        raise ValueError("--hosts needs a host-selectable recipe, not a manual layout")
+    if "layout" in cfg:
+        raise ValueError("layout is generated; use deployment and hosts instead")
+    if choices.hosts is not None:
+        cfg["hosts"] = choices.hosts
     if "hosts" in cfg:
-        if choices.hosts is not None:
-            cfg["hosts"] = choices.hosts
         machine = load(host_file(recipe_path, cfg["hosts"], mode == "centralized"))
+        if mode == "lwd":
+            plan = cfg.setdefault("deployment", {})
+            for role in ("edge", "cloud"):
+                nodes = plan.setdefault(role + "s", [{}])
+                if (
+                    not isinstance(nodes, list)
+                    or len(nodes) != 1
+                    or not isinstance(nodes[0], dict)
+                ):
+                    raise ValueError(f"expected one deployment.{role}s entry")
+                nodes[0].setdefault(
+                    "host", machine["instances"][role]["env"]["VLLM_HOST_IP"]
+                )
+            networks = machine.pop("launch_networks", {})
+            network = cfg.pop("launch_network", None)
+            if network in networks:
+                machine = deep_merge(machine, networks[network])
         paths = machine.pop("model_paths", {}).get(
             cfg.get("common", {}).get("model"), {}
         )
@@ -158,7 +175,12 @@ def prepare(
                     cfg["common"].get(section, {}), selected[section]
                 )
         cfg["ucx"] = deep_merge(cfg.get("ucx", {}), selected.get("ucx", {}))
-        cfg["layout"] = deep_merge(cfg.get("layout", {}), selected.get("layout", {}))
+        if "layout" in selected:
+            raise ValueError("profiles must override deployment, not generated layout")
+        if "deployment" in selected:
+            cfg["deployment"] = deep_merge(
+                cfg.get("deployment", {}), selected["deployment"]
+            )
 
     def contains_null(value: Any) -> bool:
         if value is None:
@@ -178,34 +200,16 @@ def prepare(
     common = deep_merge(
         cfg.get("common", {}), cfg.get("ucx", {}) if mode == "lwd" else {}
     )
-    if "deployment" in cfg:
+    if mode == "lwd":
+        if "deployment" not in cfg:
+            raise ValueError("LWD requires deployment or hosts")
         compile_host(cfg, common)
+        layout = cfg["layout"]
     instances = cfg.get("instances", {})
     if not instances:
         raise ValueError("recipe has no instances")
-    if mode == "lwd" and not cfg.get("layout"):
-        raise ValueError("lwd recipe has no layout")
-    if mode == "lwd":
-        layout = cfg["layout"]
-        deployment = layout.get("deployment", {})
-        legacy_mode = deployment.get("mode", 0)
-        if (
-            type(legacy_mode) is not int
-            or legacy_mode != 0
-            or deployment.get("scene")
-            not in (
-                "lwd_cluster",
-                "edge_share",
-            )
-        ):
-            raise ValueError("expected deployment.mode: 0 and a supported scene")
-        for group in ("edges", "clouds"):
-            if not layout.get(group) or deployment.get(group + "_num") != len(
-                layout[group]
-            ):
-                raise ValueError(f"deployment.{group}_num must match {group}")
-    elif len(instances) != 1 or cfg.get("layout"):
-        raise ValueError("centralized requires one instance and no layout")
+    if mode == "centralized" and (len(instances) != 1 or "deployment" in cfg):
+        raise ValueError("centralized requires one instance and no deployment")
     for name, spec in instances.items():
         unknown = set(spec) - {
             "role",
@@ -443,7 +447,7 @@ def main() -> int:
                 out = (
                     out
                     / recipe.stem
-                    / manifest.get("hosts", "manual")
+                    / manifest.get("hosts", "custom")
                     / manifest["target"]
                 )
             files = _render(cfg, out, manifest)

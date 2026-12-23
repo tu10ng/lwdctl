@@ -1,7 +1,5 @@
 extends: [lwd.yaml, models/dsv4.yaml]
 hosts: 194-189
-layout:
-  feature_ctrl: {enable_early_recv: true}
 common:
   sysctl: {vm.swappiness: 0, kernel.numa_balancing: 0, kernel.sched_migration_cost_ns: 50000}
   env:

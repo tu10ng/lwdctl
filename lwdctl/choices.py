@@ -57,7 +57,7 @@ def _override(cfg: dict, expression: str, loader: type) -> None:
     keys = path.split(".")
     if not sep or not raw.strip() or len(keys) < 2 or any(not k for k in keys):
         raise ValueError(f"expected --set PATH=VALUE: {expression}")
-    if keys[0] not in {"instances", "common", "ucx", "layout", "deployment"}:
+    if keys[0] not in {"instances", "common", "ucx", "deployment"}:
         raise ValueError(f"unsupported override: {path}")
     if keys[0] == "instances" and (len(keys) < 3 or keys[1] not in cfg["instances"]):
         raise ValueError(f"unknown instance override: {path}")
@@ -95,13 +95,9 @@ class Choices:
         if self.early_recv is not None:
             if central:
                 raise ValueError("--early-recv is LWD-only")
-            cfg["layout"].setdefault("feature_ctrl", {})["enable_early_recv"] = (
-                self.early_recv
-            )
-        if cfg.get("hosts") and not central:
-            plan = cfg.setdefault("deployment", {})
-            plan.setdefault("edges", [{"tp": 1}])
-            plan.setdefault("clouds", [{}])
+            cfg.setdefault("deployment", {}).setdefault("feature_ctrl", {})[
+                "enable_early_recv"
+            ] = self.early_recv
         if self.cloud_tp is not None or self.cloud_dp is not None:
             if not central and "deployment" not in cfg:
                 raise ValueError("parallel shortcuts need an automatic topology")

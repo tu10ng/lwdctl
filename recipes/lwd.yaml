@@ -21,18 +21,12 @@ ucx:
     host: 0.0.0.0
     pipeline-parallel-size: 1
     trust-remote-code: true
-layout:
-  deployment:
-    mode: 0
-    edges_num: 1
-    clouds_num: 1
-    scene: lwd_cluster
-    data_plane_comm: host
-    data_plane_host: {deployment: in_process}
+deployment:
+  scene: lwd_cluster
+  data_plane_host: {deployment: in_process}
   qos:
     data_plane: {traffic_class: 108, sl: 3}
     ctrl_plane: {dscp: 46}
   feature_ctrl:
-    enable_early_recv: false
-    scramble: {enable: false, device_id: null, custom_factor: null}
-  instance_links: [{edge: 0, cloud: 0}]
+    enable_early_recv: true
+    scramble: {enable: false}

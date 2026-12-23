@@ -2,13 +2,11 @@ extends: base.yaml
 common:
   model: /weight/Qwen3.6-27B
   defaults:
-    NIC_NAME: enp189s0f0
     VLLM_LOGGING_LEVEL: INFO
     VLLM_LWD_LOG_LEVEL: INFO
     VLLM_ENGINE_READY_TIMEOUT_S: 3600
   env:
     HCCL_IF_IP: '@VLLM_HOST_IP'
-    MASTER_ADDR: &master 76.76.26.194
     GLOO_SOCKET_IFNAME: '@NIC_NAME'
     TP_SOCKET_IFNAME: '@NIC_NAME'
     HCCL_SOCKET_IFNAME: '@NIC_NAME'
@@ -26,11 +24,7 @@ common:
     VLLM_ASCEND_GDN_FAST_PATH: 1
     VLLM_ASCEND_GDN_MAX_PADDING_RATIO: '2.0'
     VLLM_ASCEND_GDN_MAX_H_OVERALLOC_RATIO: '2.0'
-  prepend:
-    LD_PRELOAD: /usr/local/Ascend/cann-9.2.1/aarch64-linux/lib64/libjemalloc.so
-    LD_LIBRARY_PATH: /home/ucx/lib
   args:
-    master-addr: *master
     master-port: 29601
     served-model-name: qwen3.6
     max-model-len: 262144
@@ -43,10 +37,9 @@ instances:
   cloud:
     role: cloud
     defaults: {CLOUD_DEVICES: '0,1,2,3', API_PORT: 9726}
-    env: {VLLM_HOST_IP: 76.76.26.189, ASCEND_RT_VISIBLE_DEVICES: '@CLOUD_DEVICES'}
+    env: {ASCEND_RT_VISIBLE_DEVICES: '@CLOUD_DEVICES'}
     args:
       port: '@API_PORT'
-      tensor-parallel-size: 4
       gpu-memory-utilization: 0.92
       speculative-config: {method: qwen3_5_mtp, num_speculative_tokens: 3}
       compilation-config:
@@ -54,11 +47,8 @@ instances:
         cudagraph_capture_sizes: [8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 200, 208, 216, 224, 232, 240, 248, 256, 264, 272, 280, 288, 296, 304, 312, 320, 328, 336, 344, 352, 360, 368, 376, 384, 392, 400]
   edge:
     role: edge
-    defaults: {EDGE_DEVICE: 4, API_PORT: 9725}
-    env: {VLLM_HOST_IP: *master, ASCEND_RT_VISIBLE_DEVICES: '@EDGE_DEVICE'}
+    defaults: {API_PORT: 9725}
     args:
       port: '@API_PORT'
-      data-parallel-size: 1
-      tensor-parallel-size: 1
       gpu-memory-utilization: 0.95
       compilation-config: {cudagraph_mode: NONE}

@@ -1,4 +1,15 @@
 extends: cloud-189.yaml
+launch_networks:
+  management:
+    common:
+      args: {master-addr: &management 76.76.26.194}
+      env: {MASTER_ADDR: *management}
+      prepend: {LD_LIBRARY_PATH: /home/ucx/lib}
+    instances:
+      edge:
+        env: {VLLM_HOST_IP: *management}
+      cloud:
+        env: {VLLM_HOST_IP: 76.76.26.189}
 ucx:
   env: {UCX_NET_DEVICES: 'rocep67s0f0:1,enp67s0f0np0'}
 common:

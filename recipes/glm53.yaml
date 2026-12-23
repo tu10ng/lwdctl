@@ -1,9 +1,5 @@
 extends: [lwd.yaml, models/glm53.yaml]
 hosts: 18-232
-deployment:
-  scene: edge_share
-layout:
-  feature_ctrl: {enable_early_recv: true}
 common:
   defaults: {VLLM_LOGGING_LEVEL: INFO, VLLM_LWD_LOG_LEVEL: INFO}
   env:
