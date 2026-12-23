@@ -14,7 +14,7 @@ def add_options(parser: ArgumentParser) -> None:
         "--centralized", dest="mode", action="store_const", const="centralized"
     )
     mode.add_argument("--lwd", dest="mode", action="store_const", const="lwd")
-    parser.add_argument("--hosts", help="edge-cloud pair, e.g. 194-189")
+    parser.add_argument("--hosts", help="edge IDs-cloud IDs, e.g. 194,18-189,232")
     parser.add_argument("--cloud-tp", type=int)
     parser.add_argument("--cloud-dp", type=int)
     parser.add_argument("--early-recv", action=BooleanOptionalAction)
@@ -40,16 +40,27 @@ def recipe_file(name: str, mode: str | None) -> Path:
     return path
 
 
-def host_file(recipe: Path, pair: str, central: bool) -> Path:
-    if not isinstance(pair, str) or not re.fullmatch(r"[0-9]+-[0-9]+", pair):
-        raise ValueError("expected a host pair such as 194-189")
+def host_files(recipe: Path, hosts: str, central: bool) -> dict[str, list[Path]]:
+    if not isinstance(hosts, str) or not re.fullmatch(
+        r"[0-9]+(?:,[0-9]+)*-[0-9]+(?:,[0-9]+)*", hosts
+    ):
+        raise ValueError("expected edge IDs-cloud IDs, e.g. 194,18-189,232")
     root = next(
         (p / "hosts" for p in recipe.resolve().parents if (p / "hosts").is_dir()),
         Path("recipes/hosts"),
     )
-    if not (root / f"{pair}.yaml").is_file():
-        raise ValueError(f"unknown host pair: {pair}")
-    return root / (f"cloud-{pair.split('-')[1]}.yaml" if central else f"{pair}.yaml")
+    result = {}
+    for role, group in zip(("edge", "cloud"), hosts.split("-")):
+        ids = group.split(",")
+        if central and len(ids) != 1:
+            raise ValueError("centralized expects a single host pair")
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"duplicate {role} host")
+        result[role] = [root / f"{role}-{i}.yaml" for i in ids]
+        for path in result[role]:
+            if not path.is_file():
+                raise ValueError(f"unknown host: {path.stem}")
+    return result
 
 
 def _override(cfg: dict, expression: str, loader: type) -> None:
@@ -101,25 +112,30 @@ class Choices:
         if self.cloud_tp is not None or self.cloud_dp is not None:
             if not central and "deployment" not in cfg:
                 raise ValueError("parallel shortcuts need an automatic topology")
-            node = (
-                cfg["instances"]["cloud"].setdefault("args", {})
+            nodes = (
+                [cfg["instances"]["cloud"].setdefault("args", {})]
                 if central
-                else cfg["deployment"]["clouds"][0]
+                else cfg["deployment"]["clouds"]
             )
-            if self.cloud_dp is not None:
-                node["data-parallel-size" if central else "dp"] = self.cloud_dp
-                if self.cloud_tp is None:
-                    node.pop("tensor-parallel-size" if central else "tp", None)
-            if self.cloud_tp is not None:
-                node["tensor-parallel-size" if central else "tp"] = self.cloud_tp
+            for node in nodes:
+                if self.cloud_dp is not None:
+                    node["data-parallel-size" if central else "dp"] = self.cloud_dp
+                    if self.cloud_tp is None:
+                        node.pop("tensor-parallel-size" if central else "tp", None)
+                if self.cloud_tp is not None:
+                    node["tensor-parallel-size" if central else "tp"] = self.cloud_tp
         for expression in self.overrides:
             _override(cfg, expression, loader)
-        if cfg.get("hosts"):
-            _parallel(cfg, central)
+        if central and cfg.get("hosts"):
+            cloud = cfg["instances"]["cloud"]
+            args = cloud.setdefault("args", {})
+            for key in ("tensor-parallel-size", "data-parallel-size"):
+                if key in cfg["common"].get("args", {}):
+                    args.setdefault(key, cfg["common"]["args"].pop(key))
+            cloud_parallel(cloud, args, "tensor-parallel-size", "data-parallel-size")
 
 
-def _parallel(cfg: dict, central: bool) -> None:
-    cloud = cfg["instances"]["cloud"]
+def cloud_parallel(cloud: dict, node: dict, tp: str = "tp", dp: str = "dp") -> None:
     visible = cloud.get("env", {}).get("ASCEND_RT_VISIBLE_DEVICES")
     if visible == "@CLOUD_DEVICES":
         visible = cloud.get("defaults", {}).get("CLOUD_DEVICES")
@@ -127,22 +143,6 @@ def _parallel(cfg: dict, central: bool) -> None:
     count = len(ids)
     if not all(item.isdecimal() for item in ids) or len(set(ids)) != count:
         raise ValueError("expected distinct numeric cloud device IDs")
-    if central:
-        node = cloud.setdefault("args", {})
-        tp, dp = "tensor-parallel-size", "data-parallel-size"
-        for key in (tp, dp):
-            if key in cfg["common"].get("args", {}):
-                node.setdefault(key, cfg["common"]["args"].pop(key))
-    else:
-        clouds = cfg["deployment"]["clouds"]
-        if (
-            not isinstance(clouds, list)
-            or len(clouds) != 1
-            or not isinstance(clouds[0], dict)
-        ):
-            raise ValueError("expected one deployment.clouds entry")
-        node = clouds[0]
-        tp, dp = "tp", "dp"
     size = node.setdefault(dp, 1)
     if type(size) is not int or size < 1:
         raise ValueError("cloud DP must be a positive integer")

@@ -1,0 +1,17 @@
+launch_networks:
+  management:
+    env: {VLLM_HOST_IP: 76.76.26.194, MASTER_ADDR: 76.76.26.194}
+    prepend: {LD_LIBRARY_PATH: /home/ucx/lib}
+common:
+  defaults: {NIC_NAME: enp189s0f0}
+  prepend:
+    LD_PRELOAD: /usr/local/Ascend/cann-9.2.1/aarch64-linux/lib64/libjemalloc.so
+    LD_LIBRARY_PATH: /home/a00954194/ucx/ucx/lib
+instances:
+  edge:
+    role: edge
+    env:
+      VLLM_HOST_IP: 194.32.1.2
+      ASCEND_RT_VISIBLE_DEVICES: 4
+      UCX_NET_DEVICES: 'rocep67s0f0:1,enp67s0f0np0'
+    args: {compilation-config: {cudagraph_mode: NONE}}

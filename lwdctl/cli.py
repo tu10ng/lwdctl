@@ -6,13 +6,14 @@ import argparse
 import json
 import shlex
 import sys
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from lwdctl.choices import Choices, add_options, host_file, recipe_file
-from lwdctl.topology import check_host_pair, compile_host
+from lwdctl.choices import Choices, add_options, cloud_parallel, host_files, recipe_file
+from lwdctl.topology import check_host, compile_host
 from lwdctl.versions import TARGETS, adapt_layout, manifest_for
 
 DEFAULT_CHOICES = Choices()
@@ -119,6 +120,67 @@ def shell_env(name: str, value: Any) -> str:
     return f"export {name}={shlex.quote(text)}"
 
 
+def _expand_hosts(cfg: dict, files: dict, common: dict) -> None:
+    templates = cfg["instances"]
+    plan = cfg["deployment"]
+    if set(templates) != {"edge", "cloud"}:
+        raise ValueError("expected edge and cloud role templates")
+    network = cfg.pop("launch_network", None)
+    instances = {}
+    for role in ("edge", "cloud"):
+        template = templates[role]
+        nodes = plan.get(role + "s")
+        if (
+            not isinstance(nodes, list)
+            or not nodes
+            or (files and len(nodes) != len(files[role]))
+        ):
+            raise ValueError(f"deployment.{role}s must match the selected hosts")
+        for index, node in enumerate(nodes):
+            if not isinstance(node, dict):
+                raise TypeError(f"expected a mapping for {role} {index}")
+            spec = {"role": role}
+            if files:
+                machine = load(files[role][index])
+                base = machine["instances"][role]
+                node.setdefault("host", base["env"]["VLLM_HOST_IP"])
+                network_settings = machine.get("launch_networks", {}).get(network, {})
+                base = deep_merge(base, machine.get("lwd", {}))
+                base = deep_merge(base, network_settings)
+                spec = deep_merge(spec, deep_merge(machine.get("common", {}), common))
+                spec = deep_merge(spec, base)
+                path = (
+                    machine.get("model_paths", {})
+                    .get(common.get("model"), {})
+                    .get(role)
+                )
+                if path:
+                    spec["model"] = path
+            spec = deep_merge(spec, template)
+            override = node.pop("launch", {})
+            if (
+                not isinstance(override, dict)
+                or "role" in override
+                or spec.get("role") != role
+            ):
+                raise ValueError(f"invalid launch template for {role} {index}")
+            spec = deepcopy(deep_merge(spec, override))
+            remove_nulls(spec, override)
+            if files:
+                master = spec["env"]["VLLM_HOST_IP"]
+                if role == "cloud" and len(plan["edges"]) == len(nodes) == 1:
+                    # Preserve the original pair rendezvous on the edge.
+                    master = instances["edge"]["env"]["VLLM_HOST_IP"]
+                spec.setdefault("args", {}).setdefault("master-addr", master)
+                if "MASTER_ADDR" in spec["env"]:
+                    spec["env"]["MASTER_ADDR"] = spec["args"]["master-addr"]
+                if role == "cloud":
+                    cloud_parallel(spec, node)
+            name = role if len(nodes) == 1 else f"{role}_{index}"
+            instances[name] = spec
+    cfg["instances"] = instances
+
+
 def prepare(
     recipe_path: Path, profile: str | None = None, choices: Choices = DEFAULT_CHOICES
 ) -> dict[str, Any]:
@@ -132,36 +194,18 @@ def prepare(
         raise ValueError("layout is generated; use deployment and hosts instead")
     if choices.hosts is not None:
         cfg["hosts"] = choices.hosts
-    if "hosts" in cfg:
-        machine = load(host_file(recipe_path, cfg["hosts"], mode == "centralized"))
-        if mode == "lwd":
-            plan = cfg.setdefault("deployment", {})
-            for role in ("edge", "cloud"):
-                nodes = plan.setdefault(role + "s", [{}])
-                if (
-                    not isinstance(nodes, list)
-                    or len(nodes) != 1
-                    or not isinstance(nodes[0], dict)
-                ):
-                    raise ValueError(f"expected one deployment.{role}s entry")
-                nodes[0].setdefault(
-                    "host", machine["instances"][role]["env"]["VLLM_HOST_IP"]
-                )
-            networks = machine.pop("launch_networks", {})
-            network = cfg.pop("launch_network", None)
-            if network in networks:
-                machine = deep_merge(machine, networks[network])
-        paths = machine.pop("model_paths", {}).get(
-            cfg.get("common", {}).get("model"), {}
-        )
-        for role, path in paths.items():
-            machine["instances"][role]["model"] = path
-        if mode == "centralized":
-            cloud = machine["instances"]["cloud"]
-            cloud.setdefault("defaults", {})["CLOUD_DEVICES"] = cloud["env"][
-                "ASCEND_RT_VISIBLE_DEVICES"
-            ]
-        cfg = deep_merge(machine, cfg)
+    files = (
+        host_files(recipe_path, cfg["hosts"], mode == "centralized")
+        if "hosts" in cfg
+        else {}
+    )
+    if files and mode == "centralized":
+        machine = load(files["cloud"][0])
+        cloud = machine["instances"]["cloud"]
+        cloud.setdefault("defaults", {})["CLOUD_DEVICES"] = cloud["env"][
+            "ASCEND_RT_VISIBLE_DEVICES"
+        ]
+        cfg = deep_merge({k: machine[k] for k in ("common", "instances")}, cfg)
     if profile:
         selected = cfg.get("profiles", {}).get(profile)
         if selected is None:
@@ -194,6 +238,20 @@ def prepare(
     for profile_spec in cfg.get("profiles", {}).values():
         if contains_null(profile_spec):
             raise ValueError("null is only valid to remove an inherited recipe value")
+    if mode == "lwd":
+        plan = cfg.setdefault("deployment", {})
+        for role in ("edge", "cloud"):
+            cfg.setdefault("instances", {}).setdefault(role, {})
+            count = len(files[role]) if files else 1
+            nodes = plan.setdefault(role + "s", [{} for _ in range(count)])
+            if (
+                not isinstance(nodes, list)
+                or not nodes
+                or not all(isinstance(n, dict) for n in nodes)
+            ):
+                raise ValueError(
+                    f"expected nonempty deployment.{role}s list of mappings"
+                )
     choices.apply(cfg, UniqueSafeLoader)
     if mode not in ("lwd", "centralized"):
         raise ValueError(f"unsupported deployment mode: {mode}")
@@ -201,8 +259,7 @@ def prepare(
         cfg.get("common", {}), cfg.get("ucx", {}) if mode == "lwd" else {}
     )
     if mode == "lwd":
-        if "deployment" not in cfg:
-            raise ValueError("LWD requires deployment or hosts")
+        _expand_hosts(cfg, files, common)
         compile_host(cfg, common)
         layout = cfg["layout"]
     instances = cfg.get("instances", {})
@@ -212,6 +269,7 @@ def prepare(
         raise ValueError("centralized requires one instance and no deployment")
     for name, spec in instances.items():
         unknown = set(spec) - {
+            "instance_id",
             "role",
             "model",
             "env",
@@ -248,7 +306,7 @@ def prepare(
         if "lwd_config" in args.get("additional-config", {}):
             raise ValueError("lwd_config is managed by lwdctl")
     if mode == "lwd":
-        check_host_pair(layout, instances, common)
+        check_host(layout, instances, common)
     return cfg
 
 
@@ -261,13 +319,24 @@ def _resolve_bundle(
     cfg = prepare(recipe, profile, choices)
     manifest = manifest_for(cfg, recipe, profile, **versions)
     if "hosts" in cfg:
-        args = cfg["instances"]["cloud"]["args"]
-        manifest.update(
-            hosts=cfg["hosts"],
-            mode=cfg.get("mode", "lwd"),
-            cloud_tp=args["tensor-parallel-size"],
-            cloud_dp=args["data-parallel-size"],
-        )
+        manifest.update(hosts=cfg["hosts"], mode=cfg.get("mode", "lwd"))
+        if "cloud" in cfg["instances"]:
+            args = cfg["instances"]["cloud"]["args"]
+            manifest.update(
+                cloud_tp=args["tensor-parallel-size"],
+                cloud_dp=args["data-parallel-size"],
+            )
+        if len(cfg["instances"]) > 2:
+            manifest["instances"] = {
+                name: {
+                    "role": spec["role"],
+                    "id": spec["instance_id"],
+                    "host": spec["env"]["VLLM_HOST_IP"],
+                    "tp": spec["args"]["tensor-parallel-size"],
+                    "dp": spec["args"]["data-parallel-size"],
+                }
+                for name, spec in cfg["instances"].items()
+            }
     if cfg.get("layout"):
         cfg["layout"] = adapt_layout(cfg["layout"], manifest["capabilities"])
     return cfg, manifest
@@ -353,12 +422,10 @@ def _render(cfg: dict[str, Any], out: Path, manifest: dict[str, Any]) -> list[Pa
                 lines.append(f"  {flag} {shlex.quote(scalar(val))} \\")
         extra = args.get("additional-config", {})
         if mode == "lwd":
-            group = cfg["layout"][role + "s"]
-            instance_id = group[0]["id"] if len(group) == 1 else 0
             lwd_config = {
                 "path": "${TOPOLOGY}",
                 "role": role,
-                "instance_id": instance_id,
+                "instance_id": spec["instance_id"],
             }
             extra = deep_merge(extra, {"lwd_config": lwd_config})
         if extra:

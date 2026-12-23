@@ -1,5 +1,6 @@
-"""Compile one static host pair into matching launch arguments and DP endpoints."""
+"""Compile static host deployments into matching launch arguments and DP endpoints."""
 
+from itertools import pairwise
 from typing import Any
 
 
@@ -14,13 +15,9 @@ def _keys(obj: Any, allowed: set[str], key: str) -> None:
         raise ValueError(f"{key} expects a mapping with keys {sorted(allowed)}")
 
 
-def _node(plan: dict, instances: dict, common: dict, role: str) -> tuple[str, int]:
+def _node(node: dict, spec: dict, common: dict) -> tuple[str, int]:
+    role = spec["role"]
     group = role + "s"
-    nodes = plan.get(group)
-    specs = [s for s in instances.values() if s.get("role") == role]
-    if not isinstance(nodes, list) or len(nodes) != 1 or len(specs) != 1:
-        raise ValueError(f"expected one deployment.{group} entry and one {role} script")
-    node, spec = nodes[0], specs[0]
     _keys(node, {"host", "tp", "dp"}, group)
     env = {**common.get("env", {}), **spec.get("env", {})}
     host = node.get("host", env.get("VLLM_HOST_IP"))
@@ -70,6 +67,7 @@ def compile_host(cfg: dict, common: dict) -> None:
             "links",
             "ctrl_port",
             "data_port",
+            "coord_port",
             "feature_ctrl",
             "qos",
             "data_plane_host",
@@ -83,15 +81,19 @@ def compile_host(cfg: dict, common: dict) -> None:
     scene = plan.get("scene", "lwd_cluster")
     if scene not in ("lwd_cluster", "edge_share"):
         raise ValueError("expected lwd_cluster or edge_share")
-    links = [{"edge": 0, "cloud": 0}]
+    edges, clouds = len(plan["edges"]), len(plan["clouds"])
+    multi = edges > 1 or clouds > 1
+    if multi and scene != "lwd_cluster":
+        raise ValueError("multiple independent hosts require scene=lwd_cluster")
+    links = [{"edge": e, "cloud": c} for e in range(edges) for c in range(clouds)]
     if plan.get("links", links) != links:
-        raise ValueError("expected edge 0 -> cloud 0")
+        raise ValueError("expected full-mesh links in edge/cloud order")
     layout = {
         "deployment": {
             "mode": 0,
             "scene": scene,
-            "edges_num": 1,
-            "clouds_num": 1,
+            "edges_num": edges,
+            "clouds_num": clouds,
             "data_plane_comm": "host",
             "data_plane_host": plan.get(
                 "data_plane_host", {"deployment": "in_process"}
@@ -104,33 +106,57 @@ def compile_host(cfg: dict, common: dict) -> None:
         if key in plan:
             layout[key] = plan[key]
     cfg["layout"] = layout
-    instances = cfg.setdefault("instances", {})
-    for role in ("edge", "cloud"):
-        if not any(spec.get("role") == role for spec in instances.values()):
-            instances.setdefault(role, {"role": role})
-    if len(instances) != 2:
-        raise ValueError("automatic deployment needs one edge and one cloud script")
-    # The edge launches once, but has one logical endpoint per cloud DP.
-    edge_addr, _ = _node(plan, instances, common, "edge")
-    cloud_addr, count = _node(plan, instances, common, "cloud")
-    addresses = {"edge": edge_addr, "cloud": cloud_addr}
+    count = _positive(plan["clouds"][0].get("dp", 1), "cloud.dp")
     ctrl = _positive(plan.get("ctrl_port", 5558), "ctrl_port")
     data = _positive(plan.get("data_port", ctrl + max(count, 2)), "data_port")
-    if max(ctrl, data) + count - 1 > 65535 or abs(ctrl - data) < count:
-        raise ValueError("cloud ctrl/data port ranges overlap or exceed 65535")
-    for role, addr in addresses.items():
+    bases = {"ctrl_port": ctrl, "data_port": data}
+    if multi:
+        bases["coord_port"] = _positive(
+            plan.get("coord_port", max(ctrl, data) + count), "coord_port"
+        )
+    elif "coord_port" in plan:
+        raise ValueError("coord_port is only used for multi-instance clusters")
+    starts = sorted(bases.values())
+    if starts[-1] + count - 1 > 65535 or any(
+        b - a < count for a, b in pairwise(starts)
+    ):
+        raise ValueError("cloud listener ranges overlap or exceed 65535")
+    layout.update(edges=[], clouds=[])
+    addresses = set()
+    for spec in cfg["instances"].values():
+        role = spec["role"]
+        group = role + "s"
+        index = len(layout[group])
+        spec["instance_id"] = index
+        addr, dp = _node(plan[group][index], spec, common)
+        if multi and addr in addresses:
+            raise ValueError(f"expected distinct transport hosts, got {addr} twice")
+        addresses.add(addr)
+        if role == "cloud" and dp != count:
+            raise ValueError("all clouds must have the same DP count")
+        # Edge launches once but has one logical endpoint per cloud DP index.
         endpoints = []
         for idx in range(count):
             endpoint = {"dp_idx": idx, "addr": addr}
             if role == "cloud":
-                endpoint.update(ctrl_port=ctrl + idx, data_port=data + idx)
+                endpoint.update({key: base + idx for key, base in bases.items()})
             endpoints.append(endpoint)
-        layout[role + "s"] = [{"id": 0, "dp": endpoints}]
+        instance = {"id": index, "dp": endpoints}
+        if multi:
+            instance["coordination"] = {"enabled": True}
+            if role == "edge":
+                instance["coordination"]["placement_only"] = True
+        layout[group].append(instance)
 
 
-def check_host_pair(layout: dict, instances: dict, common: dict) -> None:
+def check_host(layout: dict, instances: dict, common: dict) -> None:
     cloud = layout["clouds"][0]["dp"]
-    ports = {row[key] for row in cloud for key in ("ctrl_port", "data_port")}
+    ports = {
+        row[key]
+        for row in cloud
+        for key in ("ctrl_port", "data_port", "coord_port")
+        if key in row
+    }
     for spec in instances.values():
         role = spec["role"]
         args = {
@@ -146,5 +172,8 @@ def check_host_pair(layout: dict, instances: dict, common: dict) -> None:
             raise ValueError("LWD requires pipeline-parallel-size=1")
         if role == "cloud":
             for key in ("port", "master-port", "data-parallel-rpc-port"):
-                if args.get(key) in ports:
+                value = args.get(key)
+                if isinstance(value, str) and value.startswith("@"):
+                    value = spec.get("defaults", {}).get(value[1:])
+                if value in ports:
                     raise ValueError(f"cloud {key} conflicts with a topology listener")

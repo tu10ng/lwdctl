@@ -9,3 +9,9 @@ instances:
       VLLM_HOST_IP: 189.32.1.2
       ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7'
       HCCL_SOCKET_IFNAME: '@NIC_NAME'
+lwd:
+  env: {TP_SOCKET_IFNAME: '@NIC_NAME', UCX_NET_DEVICES: 'rocep67s0f0:1,enp67s0f0np0'}
+launch_networks:
+  management:
+    env: {VLLM_HOST_IP: 76.76.26.189, MASTER_ADDR: 76.76.26.189}
+    prepend: {LD_LIBRARY_PATH: /home/ucx/lib}

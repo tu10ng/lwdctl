@@ -14,7 +14,7 @@ bash dist/qwen/start_cloud.sh
 bash dist/qwen/start_edge.sh
 ```
 
-A generated bundle contains one `start_<instance>.sh` per role and, in LWD mode, a `topology.yaml` next to the scripts. The scripts are standalone and only need the target machine's existing vLLM/Ascend environment and model files.
+A generated bundle contains one `start_<instance>.sh` per instance and, in LWD mode, a `topology.yaml` next to the scripts. The scripts are standalone and only need the target machine's existing vLLM/Ascend environment and model files.
 
 The DSV4 LWD scripts include three host-wide sysctl settings. They are **off by default**. Only on a host where these changes are approved, set `LWDCTL_APPLY_SYSCTL=1` when launching the edge or cloud script. This changes kernel settings beyond the server process; a failed sysctl stops startup. Centralized scripts do not apply these settings.
 
@@ -53,7 +53,7 @@ Each generation writes `manifest.yaml` with the preset, effective refs, full com
 
 For LWD, the generator reads topology dataclass fields from the selected vLLM commit. It retains or adds `deployment.mode: 0` only where required, removes obsolete null `scramble.device_id` and rejects a non-null value on revisions without that field. **Specify a target for current main/v032**: unlocked generation keeps legacy recipe fields and does not guarantee compatibility. If the topology schema cannot be identified, generation stops. Omit `prefill_context_parallel_size` on revisions without the field. Values above 1 require a device cloud and divisible DP rank counts. The Ascend ref is recorded, not checked for runtime PCP support. This does not verify the installed software, full topology, or model compatibility.
 
-## Static host pair
+## Static host clusters
 
 Use a top-level `deployment` for one edge and one cloud. For example, `recipes/examples/dsv4-dp4.yaml` changes only the cloud on the eight-device DSV4 host:
 
@@ -67,11 +67,24 @@ deployment:
 uv run lwdctl generate recipes/examples/dsv4-dp4.yaml --target main -o dist/dp4
 ```
 
-`deployment.edges` and `deployment.clouds` each contain one mapping. Lists replace inherited lists. DP and edge TP default to 1. Omit `host` to use the machine transport address before any launch-network overrides, or set it to a concrete LWD transport address (which may differ from the launch IP). The generator fills missing role scripts from `common` and uses instance ID 0 on each side. Put TP/DP in the deployment only, not in launch args. The generator checks literal visible-device lists, not hardware or model capacity.
+`deployment.edges` and `deployment.clouds` each contain one mapping per selected machine in CLI order. Lists replace inherited lists. DP and edge TP default to 1. Omit `host` to use the machine transport address before any launch-network overrides, or set it to a concrete LWD transport address (which may differ from the launch IP). The generator fills missing role scripts from `common` and numbers each role independently from 0. Put TP/DP in the deployment only, not in launch args. The generator checks literal visible-device lists, not hardware or model capacity.
 
 The edge **launches with DP 1**. Both topology lists have `cloud.dp` logical entries, with ports only on the cloud. `deployment.ctrl_port` defaults to 5558; `deployment.data_port` defaults to the control base plus `max(2, cloud.dp)`. Each range increments by one per DP. For DP4 the ports are 5558–5561 and 5562–5565. Set both bases explicitly if the machine reserves other ports. No live availability probe is performed.
 
-All models share `recipes/lwd.yaml`: `deployment.scene` defaults to `lwd_cluster`, early receive is enabled, and QoS and host settings belong to `deployment`. For the former GLM scene use `--set deployment.scene=edge_share`. For the former Qwen36/DSV4.1 settings use `--no-early-recv --set deployment.ctrl_port=5550 --set deployment.data_port=5700`. These options are model-independent. The machine may define a separate launch network; it never changes the generated transport addresses. Automatic placement does not handle device communication, dynamic membership or multiple instances per role. This example checks generation, not inference on the target hardware.
+All models share `recipes/lwd.yaml`: `deployment.scene` defaults to `lwd_cluster`, early receive is enabled, and QoS and host settings belong to `deployment`. For the former GLM scene use `--set deployment.scene=edge_share`. For the former Qwen36/DSV4.1 settings use `--no-early-recv --set deployment.ctrl_port=5550 --set deployment.data_port=5700`. These options are model-independent. The machine may define a separate launch network; it never changes the generated transport addresses. Automatic placement does not handle device communication, dynamic membership or multiple instances on one machine. This example checks generation, not inference on the target hardware.
+
+### Multiple independent machines
+
+```bash
+uv run lwdctl generate dsv4 --hosts 194-189,232 --cloud-dp 4
+uv run lwdctl generate glm53 --hosts 194,18-232 --cloud-dp 2
+uv run lwdctl generate dsv4 --hosts 194,18-189,232 --cloud-dp 4 \
+  --set deployment.clouds.1.tp=2 --set deployment.edges.1.launch.model=/path/to/weights
+```
+
+`--hosts` selects comma-separated edges before `-` and clouds after it. Each ID resolves to `recipes/hosts/<role>-<id>.yaml`. Check transport reachability, NICs and weights before combining machines from different networks. A role with one instance keeps `start_edge.sh` or `start_cloud.sh`; otherwise run `start_edge_0.sh`, `start_edge_1.sh`, etc. on the corresponding hosts, each beside the same topology. The manifest lists launch addresses, IDs and parallel sizes for multi-instance bundles. Each independent process group defaults to its own launch IP for `master-addr` in multi-instance mode. Single pairs retain the edge rendezvous.
+
+`lwd_cluster` connects every edge to every cloud. All clouds must use the same DP, but TP is calculated per machine. `--cloud-tp` and `--cloud-dp` apply to all clouds; indexed deployment overrides apply last. Use `instances.cloud` for a shared role template and `deployment.clouds.1.launch` for the second cloud's launch settings. Multi-instance generation enables coordination on every instance, using `placement_only` on edges (no tenant key or prefix-hit scoring). Each cloud DP also listens on `deployment.coord_port + dp_idx`, defaulting to the first port after both other ranges (5566–5569 for DP4). Open these ports only to trusted peers. Multi-instance `edge_share` requires a shared engine and is not generated.
 
 ## Recipe model
 
