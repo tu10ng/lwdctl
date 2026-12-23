@@ -1,5 +1,8 @@
-"""Compile static host deployments into matching launch arguments and DP endpoints."""
+"""Compile host deployments into matching launch arguments and DP endpoints."""
 
+import re
+from copy import deepcopy
+from ipaddress import ip_address, ip_network
 from itertools import pairwise
 from typing import Any
 
@@ -55,72 +58,186 @@ def _node(node: dict, spec: dict, common: dict) -> tuple[str, int]:
     return host, dp
 
 
-def compile_host(cfg: dict, common: dict) -> None:
-    plan = cfg["deployment"]
-    _keys(
-        plan,
-        {
-            "scene",
-            "data_plane_comm",
-            "edges",
-            "clouds",
-            "links",
-            "ctrl_port",
-            "data_port",
+def _share_edge(cfg: dict, count: int) -> None:
+    """One physical engine, one HTTP frontend per cloud."""
+    plan, layout = cfg["deployment"], cfg["layout"]
+    primary = layout["edges"][0]
+    template = cfg["instances"].pop("edge")
+    args = template["args"]
+    port = args.get("port", 8000)
+    if isinstance(port, str) and port.startswith("@"):
+        port = template.get("defaults", {}).get(port[1:])
+    port = _positive(port, "edge HTTP port")
+    rpc = _positive(plan.get("rpc_port", 8100), "rpc_port")
+    base = _positive(plan.get("api_bind_base_port", 61000), "api_bind_base_port")
+    if count > 8 or max(port + count - 1, rpc, base + 15) > 65535:
+        raise ValueError("edge_share supports up to eight frontends and ports <= 65535")
+    reserved = [*range(port, port + count), rpc, *range(base, base + 16)]
+    if len(set(reserved)) != len(reserved) or any(
+        args.get(key) in reserved for key in ("master-port", "data-parallel-rpc-port")
+    ):
+        raise ValueError("edge_share HTTP, RPC, engine IO or launch ports conflict")
+    host = ip_address(primary["dp"][0]["addr"])
+    endpoint = f"[{host}]:{rpc}" if host.version == 6 else f"{host}:{rpc}"
+    layout["deployment"]["api_bind_base_port"] = base
+    layout["edges"] = []
+    for index in range(count):
+        edge = deepcopy(primary)
+        edge["id"] = index
+        edge["api"] = {"attach" if index else "rpc_port": endpoint}
+        layout["edges"].append(edge)
+        spec = deepcopy(template)
+        spec["instance_id"] = index
+        spec["args"].pop("api_server_count", None)
+        spec["args"].update({"port": port + index, "api-server-count": count})
+        if "API_PORT" in spec.get("defaults", {}):
+            spec["defaults"]["API_PORT"] = port + index
+        cfg["instances"][f"edge_{index}"] = spec
+
+
+def _listeners(
+    plan: dict, count: int, *, coordinated: bool, dynamic: bool = False
+) -> dict:
+    ctrl = _positive(plan.get("ctrl_port", 5558), "ctrl_port")
+    data = _positive(plan.get("data_port", ctrl + max(count, 2)), "data_port")
+    bases = {"ctrl_port": ctrl, "data_port": data}
+    if coordinated:
+        bases["coord_port"] = _positive(
+            plan.get("coord_port", 18000 if dynamic else max(ctrl, data) + count),
             "coord_port",
-            "feature_ctrl",
-            "qos",
-            "data_plane_host",
-            "observability",
-            "control_plane",
-        },
-        "deployment",
-    )
+        )
+    elif "coord_port" in plan:
+        raise ValueError("coord_port requires an enabled coordination listener")
+    starts = sorted(bases.values())
+    if starts[-1] + count - 1 > 65535 or any(
+        b - a < count for a, b in pairwise(starts)
+    ):
+        raise ValueError("cloud listener ranges overlap or exceed 65535")
+    return bases
+
+
+def _dynamic(cfg: dict, common: dict, layout: dict) -> None:
+    plan = cfg["deployment"]
+    (spec,) = cfg["instances"].values()
+    role = spec["role"]
+    edge = role == "edge"
+    if (
+        layout["deployment"]["data_plane_host"].get("deployment", "in_process")
+        != "in_process"
+    ):
+        raise ValueError("dynamic membership requires host in_process")
+    if not isinstance(plan.get("name"), str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", plan["name"]
+    ):
+        raise ValueError("invalid dynamic member name")
+    addr, count = _node(plan[role + "s"][0], spec, common)
+    layout["deployment"]["dynamic_membership"] = True
+    layout["name"] = plan["name"]
+    layout["coordination"] = {"enabled": True}
+    if edge:
+        discovery = plan.get("discovery", {})
+        _keys(discovery, {"cloud_cidrs", "coord_ports"}, "discovery")
+        cidrs = discovery.get("cloud_cidrs")
+        if (
+            not isinstance(cidrs, list)
+            or not cidrs
+            or not all(isinstance(c, str) for c in cidrs)
+        ):
+            raise ValueError(
+                "dynamic edge requires --cloud-cidr or deployment.discovery.cloud_cidrs"
+            )
+        if sum(ip_network(c).num_addresses for c in cidrs) > 1024:
+            raise ValueError("use at most 1024 candidate cloud addresses")
+        ports = discovery.get("coord_ports", [18000])
+        if (
+            not isinstance(ports, list)
+            or not 1 <= len(ports) <= 16
+            or any(_positive(port, "coord_ports") > 65535 for port in ports)
+            or len(set(ports)) != len(ports)
+        ):
+            raise ValueError("expected 1-16 distinct discovery ports in 1..65535")
+        layout["discovery"] = {"cloud_cidrs": cidrs, "coord_ports": ports}
+        layout["coordination"]["placement_only"] = True
+        bases = {}
+    else:
+        bases = _listeners(plan, count, coordinated=True, dynamic=True)
+    layout["dp"] = _endpoints(addr, count, bases)
+
+
+def _endpoints(addr: str, count: int, bases: dict) -> list[dict]:
+    return [
+        {
+            "dp_idx": idx,
+            "addr": addr,
+            **{key: base + idx for key, base in bases.items()},
+        }
+        for idx in range(count)
+    ]
+
+
+def compile_host(cfg: dict, common: dict, *, dynamic: bool = False) -> None:
+    plan = cfg["deployment"]
+    keys = {
+        "scene",
+        "data_plane_comm",
+        "feature_ctrl",
+        "qos",
+        "data_plane_host",
+        "observability",
+        "control_plane",
+    }
+    if dynamic:
+        keys.update(
+            {"name", "edges", "discovery"}
+            if "edge" in cfg["instances"]
+            else {"name", "clouds"}
+        )
+    else:
+        keys.update({"edges", "clouds", "links", "rpc_port", "api_bind_base_port"})
+    if "cloud" in cfg["instances"] or not dynamic:
+        keys.update({"ctrl_port", "data_port", "coord_port"})
+    _keys(plan, keys, "deployment")
     if plan.get("data_plane_comm", "host") != "host":
-        raise ValueError("only static host communication is supported")
+        raise ValueError("only host communication is supported")
     scene = plan.get("scene", "lwd_cluster")
     if scene not in ("lwd_cluster", "edge_share"):
         raise ValueError("expected lwd_cluster or edge_share")
-    edges, clouds = len(plan["edges"]), len(plan["clouds"])
-    multi = edges > 1 or clouds > 1
-    if multi and scene != "lwd_cluster":
-        raise ValueError("multiple independent hosts require scene=lwd_cluster")
-    links = [{"edge": e, "cloud": c} for e in range(edges) for c in range(clouds)]
-    if plan.get("links", links) != links:
-        raise ValueError("expected full-mesh links in edge/cloud order")
     layout = {
         "deployment": {
-            "mode": 0,
             "scene": scene,
-            "edges_num": edges,
-            "clouds_num": clouds,
             "data_plane_comm": "host",
             "data_plane_host": plan.get(
                 "data_plane_host", {"deployment": "in_process"}
             ),
         },
         "feature_ctrl": plan.get("feature_ctrl", {}),
-        "instance_links": links,
     }
     for key in ("qos", "observability", "control_plane"):
         if key in plan:
             layout[key] = plan[key]
     cfg["layout"] = layout
+    if dynamic:
+        _dynamic(cfg, common, layout)
+        return
+    edges, clouds = len(plan["edges"]), len(plan["clouds"])
+    multi = edges > 1 or clouds > 1
+    shared = multi and scene == "edge_share"
+    if shared and edges != 1:
+        raise ValueError("edge_share needs one physical edge and one or more clouds")
+    if not shared and {"rpc_port", "api_bind_base_port"}.intersection(plan):
+        raise ValueError("frontend ports require multi-cloud edge_share")
+    if shared:
+        edges = clouds
+        links = [{"edge": i, "cloud": i} for i in range(clouds)]
+    else:
+        links = [{"edge": e, "cloud": c} for e in range(edges) for c in range(clouds)]
+    if plan.get("links", links) != links:
+        raise ValueError("links do not match the generated scene")
+    layout["deployment"].update(mode=0, edges_num=edges, clouds_num=clouds)
+    layout["instance_links"] = links
     count = _positive(plan["clouds"][0].get("dp", 1), "cloud.dp")
-    ctrl = _positive(plan.get("ctrl_port", 5558), "ctrl_port")
-    data = _positive(plan.get("data_port", ctrl + max(count, 2)), "data_port")
-    bases = {"ctrl_port": ctrl, "data_port": data}
-    if multi:
-        bases["coord_port"] = _positive(
-            plan.get("coord_port", max(ctrl, data) + count), "coord_port"
-        )
-    elif "coord_port" in plan:
-        raise ValueError("coord_port is only used for multi-instance clusters")
-    starts = sorted(bases.values())
-    if starts[-1] + count - 1 > 65535 or any(
-        b - a < count for a, b in pairwise(starts)
-    ):
-        raise ValueError("cloud listener ranges overlap or exceed 65535")
+    coordinated = multi or scene == "edge_share"
+    bases = _listeners(plan, count, coordinated=coordinated)
     layout.update(edges=[], clouds=[])
     addresses = set()
     for spec in cfg["instances"].values():
@@ -135,22 +252,19 @@ def compile_host(cfg: dict, common: dict) -> None:
         if role == "cloud" and dp != count:
             raise ValueError("all clouds must have the same DP count")
         # Edge launches once but has one logical endpoint per cloud DP index.
-        endpoints = []
-        for idx in range(count):
-            endpoint = {"dp_idx": idx, "addr": addr}
-            if role == "cloud":
-                endpoint.update({key: base + idx for key, base in bases.items()})
-            endpoints.append(endpoint)
+        endpoints = _endpoints(addr, count, bases if role == "cloud" else {})
         instance = {"id": index, "dp": endpoints}
-        if multi:
+        if coordinated and (role == "cloud" or scene == "lwd_cluster"):
             instance["coordination"] = {"enabled": True}
             if role == "edge":
                 instance["coordination"]["placement_only"] = True
         layout[group].append(instance)
+    if shared:
+        _share_edge(cfg, clouds)
 
 
 def check_host(layout: dict, instances: dict, common: dict) -> None:
-    cloud = layout["clouds"][0]["dp"]
+    cloud = layout["dp"] if "dp" in layout else layout["clouds"][0]["dp"]
     ports = {
         row[key]
         for row in cloud

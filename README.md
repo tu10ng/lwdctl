@@ -71,7 +71,7 @@ uv run lwdctl generate recipes/examples/dsv4-dp4.yaml --target main -o dist/dp4
 
 The edge **launches with DP 1**. Both topology lists have `cloud.dp` logical entries, with ports only on the cloud. `deployment.ctrl_port` defaults to 5558; `deployment.data_port` defaults to the control base plus `max(2, cloud.dp)`. Each range increments by one per DP. For DP4 the ports are 5558–5561 and 5562–5565. Set both bases explicitly if the machine reserves other ports. No live availability probe is performed.
 
-All models share `recipes/lwd.yaml`: `deployment.scene` defaults to `lwd_cluster`, early receive is enabled, and QoS and host settings belong to `deployment`. For the former GLM scene use `--set deployment.scene=edge_share`. For the former Qwen36/DSV4.1 settings use `--no-early-recv --set deployment.ctrl_port=5550 --set deployment.data_port=5700`. These options are model-independent. The machine may define a separate launch network; it never changes the generated transport addresses. Automatic placement does not handle device communication, dynamic membership or multiple instances on one machine. This example checks generation, not inference on the target hardware.
+All models share `recipes/lwd.yaml`: `deployment.scene` defaults to `lwd_cluster`, early receive is enabled, and QoS and host settings belong to `deployment`. For the former GLM scene use `--set deployment.scene=edge_share`. For the former Qwen36/DSV4.1 settings use `--no-early-recv --set deployment.ctrl_port=5550 --set deployment.data_port=5700`. These options are model-independent. The machine may define a separate launch network; it never changes the generated transport addresses. Static host placement uses one engine per machine; shared frontends are described below. Device communication is not generated. This example checks generation, not inference on the target hardware.
 
 ### Multiple independent machines
 
@@ -84,7 +84,28 @@ uv run lwdctl generate dsv4 --hosts 194,18-189,232 --cloud-dp 4 \
 
 `--hosts` selects comma-separated edges before `-` and clouds after it. Each ID resolves to `recipes/hosts/<role>-<id>.yaml`. Check transport reachability, NICs and weights before combining machines from different networks. A role with one instance keeps `start_edge.sh` or `start_cloud.sh`; otherwise run `start_edge_0.sh`, `start_edge_1.sh`, etc. on the corresponding hosts, each beside the same topology. The manifest lists launch addresses, IDs and parallel sizes for multi-instance bundles. Each independent process group defaults to its own launch IP for `master-addr` in multi-instance mode. Single pairs retain the edge rendezvous.
 
-`lwd_cluster` connects every edge to every cloud. All clouds must use the same DP, but TP is calculated per machine. `--cloud-tp` and `--cloud-dp` apply to all clouds; indexed deployment overrides apply last. Use `instances.cloud` for a shared role template and `deployment.clouds.1.launch` for the second cloud's launch settings. Multi-instance generation enables coordination on every instance, using `placement_only` on edges (no tenant key or prefix-hit scoring). Each cloud DP also listens on `deployment.coord_port + dp_idx`, defaulting to the first port after both other ranges (5566–5569 for DP4). Open these ports only to trusted peers. Multi-instance `edge_share` requires a shared engine and is not generated.
+`lwd_cluster` connects every edge to every cloud. All clouds must use the same DP, but TP is calculated per machine. `--cloud-tp` and `--cloud-dp` apply to all clouds; indexed deployment overrides apply last. Use `instances.cloud` for a shared role template and `deployment.clouds.1.launch` for the second cloud's launch settings. Multi-instance generation enables coordination on every instance, using `placement_only` on edges (no tenant key or prefix-hit scoring). Each cloud DP also listens on `deployment.coord_port + dp_idx`, defaulting to the first port after both other ranges (5566–5569 for DP4). Open these ports only to trusted peers.
+
+### Shared edge engine (static)
+
+```bash
+uv run lwdctl generate qwen36 --scene edge_share --hosts 194-189,232 --cloud-dp 2
+```
+
+Select **one** physical edge and up to eight distinct clouds. Each logical edge connects only to the cloud with the same index. Copy the same topology to every machine. Start each cloud on its own host; on the edge run `start_edge_0.sh` (primary) and `start_edge_1.sh` (attached frontend) in separate terminals without waiting for the primary to finish initialization. Only the primary starts the engine. A single cloud keeps the original unsuffixed scripts. Every cloud DP has a coordination listener, including single-pair edge_share.
+
+HTTP ports start at the edge recipe port and increment by frontend index. For example, use `--set instances.edge.args.port=9800` for 9800 and 9801. The registration endpoint uses the edge transport IP and `deployment.rpc_port` (8100); `deployment.api_bind_base_port` reserves 16 engine IO ports from 61000. Default edge_share output adds an `edge_share` subdirectory to avoid mixing scripts with a full mesh.
+
+### Dynamic membership (one independent bundle per host)
+
+```bash
+uv run lwdctl generate qwen36 --dynamic cloud-189 --cloud-dp 2
+uv run lwdctl generate qwen36 --dynamic edge-194 --cloud-cidr 189.32.1.2/32
+```
+
+Use the local script and topology together on **that node only**. The cloud declares its own DPs, not an edge inventory. The edge only declares local DP0; repeat `--cloud-cidr` for approved cloud transport ranges (up to 1024 addresses total). The generator makes no network connections. Discovery is performed by the LWD runtime. Only use trusted networks; member names and candidate ranges are not authentication. By default cloud DP0 listens for coordination on 18000 and subsequent DPs increment by one. For a different base use `--set deployment.coord_port=18020` on the cloud and `--set deployment.discovery.coord_ports=[18020]` on the edge. Edges use placement-only coordination. No external gateway is configured.
+
+`--dynamic` replaces `--hosts`; the member name defaults to the host ID, e.g. `cloud-189`. Use `--name` for an explicit unique identity and `-o` for separate experiments. Both scenes use independent engines in dynamic mode, **not** static frontend attachment. Use the same scene on peers. Dynamic membership requires host in_process and defaults to target main even with a recipe path. Output defaults to `dist/<recipe>/<role-id>/<target>` with the same scene suffix as static mode.
 
 ## Recipe model
 

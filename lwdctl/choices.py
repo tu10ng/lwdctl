@@ -14,7 +14,20 @@ def add_options(parser: ArgumentParser) -> None:
         "--centralized", dest="mode", action="store_const", const="centralized"
     )
     mode.add_argument("--lwd", dest="mode", action="store_const", const="lwd")
-    parser.add_argument("--hosts", help="edge IDs-cloud IDs, e.g. 194,18-189,232")
+    placement = parser.add_mutually_exclusive_group()
+    placement.add_argument(
+        "--dynamic",
+        metavar="ROLE-ID",
+        help="one dynamic host, e.g. edge-194 or cloud-189",
+    )
+    parser.add_argument("--name", help="dynamic member name (defaults to ROLE-ID)")
+    parser.add_argument(
+        "--cloud-cidr",
+        action="append",
+        help="dynamic edge: allowed cloud candidates (repeatable)",
+    )
+    placement.add_argument("--hosts", help="edge IDs-cloud IDs, e.g. 194,18-189,232")
+    parser.add_argument("--scene", choices=("lwd_cluster", "edge_share"))
     parser.add_argument("--cloud-tp", type=int)
     parser.add_argument("--cloud-dp", type=int)
     parser.add_argument("--early-recv", action=BooleanOptionalAction)
@@ -40,17 +53,27 @@ def recipe_file(name: str, mode: str | None) -> Path:
     return path
 
 
-def host_files(recipe: Path, hosts: str, central: bool) -> dict[str, list[Path]]:
-    if not isinstance(hosts, str) or not re.fullmatch(
-        r"[0-9]+(?:,[0-9]+)*-[0-9]+(?:,[0-9]+)*", hosts
-    ):
-        raise ValueError("expected edge IDs-cloud IDs, e.g. 194,18-189,232")
+def host_files(
+    recipe: Path, hosts: str, central: bool, dynamic: bool = False
+) -> dict[str, list[Path]]:
+    if dynamic:
+        if not isinstance(hosts, str) or not re.fullmatch(
+            r"(edge|cloud)-[0-9]+", hosts
+        ):
+            raise ValueError("expected one dynamic host, e.g. edge-194 or cloud-189")
+        groups = [hosts.split("-")]
+    else:
+        if not isinstance(hosts, str) or not re.fullmatch(
+            r"[0-9]+(?:,[0-9]+)*-[0-9]+(?:,[0-9]+)*", hosts
+        ):
+            raise ValueError("expected edge IDs-cloud IDs, e.g. 194,18-189,232")
+        groups = zip(("edge", "cloud"), hosts.split("-"))
     root = next(
         (p / "hosts" for p in recipe.resolve().parents if (p / "hosts").is_dir()),
         Path("recipes/hosts"),
     )
     result = {}
-    for role, group in zip(("edge", "cloud"), hosts.split("-")):
+    for role, group in groups:
         ids = group.split(",")
         if central and len(ids) != 1:
             raise ValueError("centralized expects a single host pair")
@@ -100,9 +123,24 @@ class Choices:
     cloud_dp: int | None = None
     early_recv: bool | None = None
     overrides: tuple[str, ...] = ()
+    scene: str | None = None
+    dynamic: str | None = None
+    name: str | None = None
+    cloud_cidrs: tuple[str, ...] = ()
 
     def apply(self, cfg: dict, loader: type) -> None:
         central = cfg.get("mode") == "centralized"
+        if self.dynamic:
+            plan = cfg["deployment"]
+            plan["name"] = self.name or self.dynamic
+            if self.cloud_cidrs:
+                plan.setdefault("discovery", {})["cloud_cidrs"] = list(self.cloud_cidrs)
+        elif self.name or self.cloud_cidrs:
+            raise ValueError("--name and --cloud-cidr require --dynamic")
+        if self.scene:
+            if central:
+                raise ValueError("--scene is LWD-only")
+            cfg["deployment"]["scene"] = self.scene
         if self.early_recv is not None:
             if central:
                 raise ValueError("--early-recv is LWD-only")
@@ -110,6 +148,8 @@ class Choices:
                 "enable_early_recv"
             ] = self.early_recv
         if self.cloud_tp is not None or self.cloud_dp is not None:
+            if self.dynamic and self.dynamic.startswith("edge-"):
+                raise ValueError("dynamic edges discover cloud parallelism at runtime")
             if not central and "deployment" not in cfg:
                 raise ValueError("parallel shortcuts need an automatic topology")
             nodes = (

@@ -127,7 +127,7 @@ def _expand_hosts(cfg: dict, files: dict, common: dict) -> None:
         raise ValueError("expected edge and cloud role templates")
     network = cfg.pop("launch_network", None)
     instances = {}
-    for role in ("edge", "cloud"):
+    for role in files or ("edge", "cloud"):
         template = templates[role]
         nodes = plan.get(role + "s")
         if (
@@ -168,7 +168,11 @@ def _expand_hosts(cfg: dict, files: dict, common: dict) -> None:
             remove_nulls(spec, override)
             if files:
                 master = spec["env"]["VLLM_HOST_IP"]
-                if role == "cloud" and len(plan["edges"]) == len(nodes) == 1:
+                if (
+                    role == "cloud"
+                    and "edge" in instances
+                    and len(plan["edges"]) == len(nodes) == 1
+                ):
                     # Preserve the original pair rendezvous on the edge.
                     master = instances["edge"]["env"]["VLLM_HOST_IP"]
                 spec.setdefault("args", {}).setdefault("master-addr", master)
@@ -192,10 +196,16 @@ def prepare(
         )
     if "layout" in cfg:
         raise ValueError("layout is generated; use deployment and hosts instead")
+    if choices.dynamic:
+        if mode != "lwd" or choices.hosts is not None:
+            raise ValueError("--dynamic requires LWD and replaces --hosts")
+        cfg["hosts"] = choices.dynamic
     if choices.hosts is not None:
         cfg["hosts"] = choices.hosts
     files = (
-        host_files(recipe_path, cfg["hosts"], mode == "centralized")
+        host_files(
+            recipe_path, cfg["hosts"], mode == "centralized", bool(choices.dynamic)
+        )
         if "hosts" in cfg
         else {}
     )
@@ -242,6 +252,8 @@ def prepare(
         plan = cfg.setdefault("deployment", {})
         for role in ("edge", "cloud"):
             cfg.setdefault("instances", {}).setdefault(role, {})
+            if files and role not in files:
+                continue
             count = len(files[role]) if files else 1
             nodes = plan.setdefault(role + "s", [{} for _ in range(count)])
             if (
@@ -260,7 +272,7 @@ def prepare(
     )
     if mode == "lwd":
         _expand_hosts(cfg, files, common)
-        compile_host(cfg, common)
+        compile_host(cfg, common, dynamic=bool(choices.dynamic))
         layout = cfg["layout"]
     instances = cfg.get("instances", {})
     if not instances:
@@ -326,6 +338,8 @@ def _resolve_bundle(
                 cloud_tp=args["tensor-parallel-size"],
                 cloud_dp=args["data-parallel-size"],
             )
+        if choices.dynamic:
+            manifest["member"] = cfg["layout"]["name"]
         if len(cfg["instances"]) > 2:
             manifest["instances"] = {
                 name: {
@@ -425,8 +439,9 @@ def _render(cfg: dict[str, Any], out: Path, manifest: dict[str, Any]) -> list[Pa
             lwd_config = {
                 "path": "${TOPOLOGY}",
                 "role": role,
-                "instance_id": spec["instance_id"],
             }
+            if "instance_id" in spec:
+                lwd_config["instance_id"] = spec["instance_id"]
             extra = deep_merge(extra, {"lwd_config": lwd_config})
         if extra:
             encoded = json.dumps(extra, separators=(",", ":")).replace('"', '\\"')
@@ -475,10 +490,14 @@ def main() -> int:
             args.cloud_dp,
             args.early_recv,
             tuple(args.overrides),
+            scene=args.scene,
+            dynamic=args.dynamic,
+            name=args.name,
+            cloud_cidrs=tuple(args.cloud_cidr or ()),
         )
         target = args.target
         if (
-            recipe != Path(args.recipe)
+            (recipe != Path(args.recipe) or args.dynamic)
             and args.vllm_ref is None
             and args.ascend_ref is None
         ):
@@ -510,13 +529,19 @@ def main() -> int:
             print(yaml.safe_dump(cfg, sort_keys=False))
         else:
             out = Path(args.output or "dist")
-            if args.output is None and recipe != Path(args.recipe):
+            if args.output is None and (recipe != Path(args.recipe) or args.dynamic):
                 out = (
                     out
                     / recipe.stem
                     / manifest.get("hosts", "custom")
                     / manifest["target"]
                 )
+            if (
+                args.output is None
+                and cfg.get("layout", {}).get("deployment", {}).get("scene")
+                == "edge_share"
+            ):
+                out /= "edge_share"
             files = _render(cfg, out, manifest)
             print(
                 json.dumps({"generated": [str(x) for x in files]}, ensure_ascii=False)

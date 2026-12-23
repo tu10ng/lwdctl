@@ -50,6 +50,9 @@ def _schema(repo: Path, commit: str) -> dict[str, bool]:
         if not required <= fields.get(name, set()):
             raise ValueError(f"unknown {name} schema at {commit}:{TOPOLOGY}")
     return {
+        "dynamic_membership": "dynamic_membership" in fields["LwdDeployment"],
+        "frontend_attach": "api" in fields["LwdInstance"]
+        and "attach" in fields.get("LwdApi", set()),
         "topology_pcp": PCP in fields["LwdInstance"],
         "deployment_mode": "mode" in fields["LwdDeployment"],
         "scramble_device_id": "device_id" in fields["LwdScramble"],
@@ -61,6 +64,13 @@ def adapt_layout(layout: dict, capabilities: dict) -> dict:
         return layout
     result = dict(layout)
     deployment = dict(layout["deployment"])
+    if deployment.get("dynamic_membership") and not capabilities["dynamic_membership"]:
+        raise ValueError("selected vllm revision does not support dynamic membership")
+    if (
+        any("api" in edge for edge in layout.get("edges", []))
+        and not capabilities["frontend_attach"]
+    ):
+        raise ValueError("selected vllm revision does not support frontend attachment")
     if capabilities["deployment_mode"]:
         deployment.setdefault("mode", 0)
     else:
@@ -82,7 +92,7 @@ def adapt_layout(layout: dict, capabilities: dict) -> dict:
 
 def _check_pcp(layout: dict[str, Any], supported: bool | None) -> None:
     for group in ("edges", "clouds"):
-        for index, instance in enumerate(layout[group]):
+        for index, instance in enumerate(layout.get(group, [])):
             if PCP not in instance:
                 continue
             key = f"layout.{group}[{index}].{PCP}"
