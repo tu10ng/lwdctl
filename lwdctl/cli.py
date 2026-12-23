@@ -11,7 +11,8 @@ from typing import Any
 
 import yaml
 
-from lwdctl.versions import TARGETS, manifest_for
+from lwdctl.topology import check_host_pair, compile_host
+from lwdctl.versions import TARGETS, adapt_layout, manifest_for
 
 
 def unique_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode) -> dict[str, Any]:
@@ -131,6 +132,7 @@ def prepare(recipe_path: Path, profile: str | None = None) -> dict[str, Any]:
                 )
         cfg["ucx"] = deep_merge(cfg.get("ucx", {}), selected.get("ucx", {}))
         cfg["layout"] = deep_merge(cfg.get("layout", {}), selected.get("layout", {}))
+
     def contains_null(value: Any) -> bool:
         if value is None:
             return True
@@ -146,6 +148,11 @@ def prepare(recipe_path: Path, profile: str | None = None) -> dict[str, Any]:
     mode = cfg.get("mode", "lwd")
     if mode not in ("lwd", "centralized"):
         raise ValueError(f"unsupported deployment mode: {mode}")
+    common = deep_merge(
+        cfg.get("common", {}), cfg.get("ucx", {}) if mode == "lwd" else {}
+    )
+    if "deployment" in cfg:
+        compile_host(cfg, common)
     instances = cfg.get("instances", {})
     if not instances:
         raise ValueError("recipe has no instances")
@@ -154,9 +161,15 @@ def prepare(recipe_path: Path, profile: str | None = None) -> dict[str, Any]:
     if mode == "lwd":
         layout = cfg["layout"]
         deployment = layout.get("deployment", {})
-        if deployment.get("mode") != 0 or deployment.get("scene") not in (
-            "lwd_cluster",
-            "edge_share",
+        legacy_mode = deployment.get("mode", 0)
+        if (
+            type(legacy_mode) is not int
+            or legacy_mode != 0
+            or deployment.get("scene")
+            not in (
+                "lwd_cluster",
+                "edge_share",
+            )
         ):
             raise ValueError("expected deployment.mode: 0 and a supported scene")
         for group in ("edges", "clouds"):
@@ -166,9 +179,6 @@ def prepare(recipe_path: Path, profile: str | None = None) -> dict[str, Any]:
                 raise ValueError(f"deployment.{group}_num must match {group}")
     elif len(instances) != 1 or cfg.get("layout"):
         raise ValueError("centralized requires one instance and no layout")
-    common = deep_merge(
-        cfg.get("common", {}), cfg.get("ucx", {}) if mode == "lwd" else {}
-    )
     for name, spec in instances.items():
         unknown = set(spec) - {
             "role",
@@ -197,19 +207,34 @@ def prepare(recipe_path: Path, profile: str | None = None) -> dict[str, Any]:
         if loader.get("enable_multithread_load") and args.get(
             "safetensors-load-strategy"
         ) not in (None, "lazy"):
-            raise ValueError("enable_multithread_load requires lazy safetensors loading")
+            raise ValueError(
+                "enable_multithread_load requires lazy safetensors loading"
+            )
         if args.get("enable-auto-tool-choice") and not args.get("tool-call-parser"):
             raise ValueError("enable-auto-tool-choice requires tool-call-parser")
         if spec["role"] == "edge" and "speculative-config" in args:
             raise ValueError("edge must not set speculative-config")
         if "lwd_config" in args.get("additional-config", {}):
             raise ValueError("lwd_config is managed by lwdctl")
+    if mode == "lwd":
+        check_host_pair(layout, instances, common)
     return cfg
 
 
-def render(recipe_path: Path, out: Path, profile: str | None = None, **versions: Any) -> list[Path]:
-    cfg = prepare(recipe_path, profile)
-    manifest = manifest_for(cfg, recipe_path, profile, **versions)
+def _resolve_bundle(
+    recipe: Path, profile: str | None, **versions: Any
+) -> tuple[dict, dict]:
+    cfg = prepare(recipe, profile)
+    manifest = manifest_for(cfg, recipe, profile, **versions)
+    if cfg.get("layout"):
+        cfg["layout"] = adapt_layout(cfg["layout"], manifest["capabilities"])
+    return cfg, manifest
+
+
+def render(
+    recipe_path: Path, out: Path, profile: str | None = None, **versions: Any
+) -> list[Path]:
+    cfg, manifest = _resolve_bundle(recipe_path, profile, **versions)
     return _render(cfg, out, manifest)
 
 
@@ -286,7 +311,13 @@ def _render(cfg: dict[str, Any], out: Path, manifest: dict[str, Any]) -> list[Pa
                 lines.append(f"  {flag} {shlex.quote(scalar(val))} \\")
         extra = args.get("additional-config", {})
         if mode == "lwd":
-            lwd_config = {"path": "${TOPOLOGY}", "role": role, "instance_id": 0}
+            group = cfg["layout"][role + "s"]
+            instance_id = group[0]["id"] if len(group) == 1 else 0
+            lwd_config = {
+                "path": "${TOPOLOGY}",
+                "role": role,
+                "instance_id": instance_id,
+            }
             extra = deep_merge(extra, {"lwd_config": lwd_config})
         if extra:
             encoded = json.dumps(extra, separators=(",", ":")).replace('"', '\\"')
@@ -311,20 +342,33 @@ def main() -> int:
         x.add_argument("recipe")
         x.add_argument("-o", "--output", default="dist")
         x.add_argument("--profile")
-        x.add_argument("--target", choices=TARGETS, help="default Git refs for both repos")
+        x.add_argument(
+            "--target", choices=TARGETS, help="default Git refs for both repos"
+        )
         x.add_argument("--vllm-ref", help="vllm branch, tag or commit")
         x.add_argument("--ascend-ref", help="vllm-ascend branch, tag or commit")
         x.add_argument("--vllm-repo", type=Path, help="local repo (default: ../vllm)")
-        x.add_argument("--ascend-repo", type=Path, help="local repo (default: ../vllm-ascend)")
+        x.add_argument(
+            "--ascend-repo", type=Path, help="local repo (default: ../vllm-ascend)"
+        )
     args = p.parse_args()
     try:
         recipe = Path(args.recipe)
-        cfg = prepare(recipe, args.profile)
-        manifest = manifest_for(
-            cfg, recipe, args.profile, target=args.target,
-            vllm_ref=args.vllm_ref, ascend_ref=args.ascend_ref,
-            vllm_repo=args.vllm_repo, ascend_repo=args.ascend_repo,
+        cfg, manifest = _resolve_bundle(
+            recipe,
+            args.profile,
+            target=args.target,
+            vllm_ref=args.vllm_ref,
+            ascend_ref=args.ascend_ref,
+            vllm_repo=args.vllm_repo,
+            ascend_repo=args.ascend_repo,
         )
+        if not manifest["sources"] and cfg.get("layout"):
+            print(
+                "lwdctl: unlocked layout; use --target main or --target v032 "
+                "to adapt legacy fields to the target schema",
+                file=sys.stderr,
+            )
         if args.cmd == "validate":
             result = {"valid": True, "instances": list(cfg["instances"])}
             if manifest["sources"]:

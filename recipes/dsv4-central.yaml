@@ -8,6 +8,7 @@ common:
     HCCL_IF_IP: '@VLLM_HOST_IP'
   args:
     port: 8765
+    tensor-parallel-size: 8
     data-parallel-size: 1
     safetensors-load-strategy: null
     model-loader-extra-config: {enable_multithread_load: true, num_threads: 128}

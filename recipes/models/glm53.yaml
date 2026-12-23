@@ -15,7 +15,6 @@ common:
   args:
     enable-prefix-caching: false
     host: 0.0.0.0
-    data-parallel-size: 1
     pipeline-parallel-size: 1
     async-scheduling: true
     seed: 1024

@@ -11,4 +11,3 @@ instances:
     env:
       ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15'
       VLLM_HOST_IP: 51.232.0.2
-    args: {tensor-parallel-size: 16}

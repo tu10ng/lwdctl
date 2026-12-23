@@ -1,6 +1,9 @@
 extends: [lwd.yaml, models/glm53.yaml, hosts/18-232.yaml]
+deployment:
+  scene: edge_share
+  edges: [{tp: 1}]
+  clouds: [{tp: 16, dp: 1}]
 layout:
-  deployment: {scene: edge_share}
   feature_ctrl: {enable_early_recv: true}
 common:
   defaults: {VLLM_LOGGING_LEVEL: INFO, VLLM_LWD_LOG_LEVEL: INFO}

@@ -1,10 +1,12 @@
 extends: [lwd.yaml, models/dsv4.yaml, hosts/194-189.yaml]
+deployment:
+  edges: [{tp: 1}]
+  clouds: [{tp: 8, dp: 1}]
 layout:
   feature_ctrl: {enable_early_recv: true}
 common:
   sysctl: {vm.swappiness: 0, kernel.numa_balancing: 0, kernel.sched_migration_cost_ns: 50000}
   env:
-    VLLM_HOST_IP: 189.32.1.2
     GLOO_SOCKET_IFNAME: lo
     VLLM_ASCEND_ENABLE_FLASHCOMM1: 1
   prepend: {LD_LIBRARY_PATH: /home/a00954194/ucx/ucx/lib}
@@ -13,8 +15,6 @@ common:
     safetensors-load-strategy: prefetch
 instances:
   edge:
-    role: edge
-    env: {VLLM_HOST_IP: 194.32.1.2, ASCEND_RT_VISIBLE_DEVICES: 4, VLLM_ASCEND_ENABLE_FLASHCOMM1: 0}
-    args: {port: 9725, tensor-parallel-size: 1, compilation-config: {cudagraph_mode: NONE}}
+    args: {port: 9725}
   cloud:
-    args: {port: 7500, tensor-parallel-size: 8}
+    args: {port: 7500}

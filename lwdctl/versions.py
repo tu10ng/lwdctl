@@ -27,22 +27,57 @@ def _git(repo: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
-def _has_pcp(repo: Path, commit: str) -> bool:
+def _schema(repo: Path, commit: str) -> dict[str, bool]:
     source = _git(repo, "cat-file", "blob", f"{commit}:{TOPOLOGY}")
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:
         raise ValueError(f"cannot parse {commit}:{TOPOLOGY}: {exc}") from exc
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef) and node.name == "LwdInstance":
-            fields = {
-                item.target.id
-                for item in node.body
-                if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name)
-            }
-            if {"id", "dp"} <= fields:
-                return PCP in fields
-    raise ValueError(f"unknown LwdInstance schema at {commit}:{TOPOLOGY}")
+    fields = {
+        node.name: {
+            item.target.id
+            for item in node.body
+            if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name)
+        }
+        for node in tree.body
+        if isinstance(node, ast.ClassDef)
+    }
+    for name, required in (
+        ("LwdInstance", {"id", "dp"}),
+        ("LwdDeployment", {"scene", "data_plane_comm"}),
+        ("LwdScramble", {"enable"}),
+    ):
+        if not required <= fields.get(name, set()):
+            raise ValueError(f"unknown {name} schema at {commit}:{TOPOLOGY}")
+    return {
+        "topology_pcp": PCP in fields["LwdInstance"],
+        "deployment_mode": "mode" in fields["LwdDeployment"],
+        "scramble_device_id": "device_id" in fields["LwdScramble"],
+    }
+
+
+def adapt_layout(layout: dict, capabilities: dict) -> dict:
+    if not capabilities:
+        return layout
+    result = dict(layout)
+    deployment = dict(layout["deployment"])
+    if capabilities["deployment_mode"]:
+        deployment.setdefault("mode", 0)
+    else:
+        deployment.pop("mode", None)
+    result["deployment"] = deployment
+    features = layout.get("feature_ctrl", {})
+    scramble = features.get("scramble", {})
+    if not capabilities["scramble_device_id"] and "device_id" in scramble:
+        if scramble["device_id"] is not None:
+            raise ValueError(
+                "selected vllm revision does not support scramble.device_id"
+            )
+        result["feature_ctrl"] = {
+            **features,
+            "scramble": {k: v for k, v in scramble.items() if k != "device_id"},
+        }
+    return result
 
 
 def _check_pcp(layout: dict[str, Any], supported: bool | None) -> None:
@@ -106,7 +141,7 @@ def manifest_for(
             )
             sources[name] = {"ref": ref, "commit": commit}
             if name == "vllm" and cfg.get("layout"):
-                capabilities["topology_pcp"] = _has_pcp(repo, commit)
+                capabilities = _schema(repo, commit)
     if cfg.get("layout"):
         _check_pcp(cfg["layout"], capabilities.get("topology_pcp"))
     return {

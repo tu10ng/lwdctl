@@ -33,7 +33,27 @@ uv run lwdctl validate recipes/dsv4.yaml --target v032 --ascend-ref HEAD
 
 Each generation writes `manifest.yaml` with the preset, effective refs, full commits, profile and detected capabilities. Without refs or a preset it records `unlocked` and requires no Git repositories. With revisions, `inspect` returns `manifest` and `config`; `validate` includes the manifest in its JSON. Use separate output directories for different bundles.
 
-For LWD, the first check reads `LwdInstance` from the selected vLLM commit. If the topology schema cannot be identified, generation stops. Omit `prefill_context_parallel_size` on revisions without the field. Values above 1 require a device cloud and divisible DP rank counts. The Ascend ref is recorded, not checked for runtime PCP support. This does not verify the installed software, full topology, or model compatibility.
+For LWD, the generator reads topology dataclass fields from the selected vLLM commit. It retains or adds `deployment.mode: 0` only where required, removes obsolete null `scramble.device_id` and rejects a non-null value on revisions without that field. **Specify a target for current main/v032**: unlocked generation keeps legacy recipe fields and does not guarantee compatibility. If the topology schema cannot be identified, generation stops. Omit `prefill_context_parallel_size` on revisions without the field. Values above 1 require a device cloud and divisible DP rank counts. The Ascend ref is recorded, not checked for runtime PCP support. This does not verify the installed software, full topology, or model compatibility.
+
+## Static host pair
+
+Use a top-level `deployment` for one edge and one cloud. For example, `recipes/examples/dsv4-dp4.yaml` changes only the cloud on the eight-device DSV4 host:
+
+```yaml
+extends: ../dsv4.yaml
+deployment:
+  clouds: [{tp: 2, dp: 4}]
+```
+
+```bash
+uv run lwdctl generate recipes/examples/dsv4-dp4.yaml --target main -o dist/dp4
+```
+
+`deployment.edges` and `deployment.clouds` each contain one mapping. Lists replace inherited lists. `tp` and `dp` default to 1. Omit `host` to use the role's literal `VLLM_HOST_IP`, or set it to a concrete LWD transport address (which may differ from the launch IP). The generator fills missing role scripts from `common` and uses instance ID 0 on each side. Put TP/DP in the deployment only, not in launch args. The generator checks literal visible-device lists, not hardware or model capacity.
+
+The edge **launches with DP 1**. Both topology lists have `cloud.dp` logical entries, with ports only on the cloud. `deployment.ctrl_port` defaults to 5558; `deployment.data_port` defaults to the control base plus `max(2, cloud.dp)`. Each range increments by one per DP. For DP4 the ports are 5558–5561 and 5562–5565. Set both bases explicitly if the machine reserves other ports. No live availability probe is performed.
+
+`deployment.scene` selects `lwd_cluster` or `edge_share`. QoS, features and host settings still come from `layout`. For manual placement omit the top-level `deployment` and supply the complete `layout` instead. Automatic placement does not handle device communication, dynamic membership or multiple instances per role. This example checks generation, not inference on the target hardware.
 
 ## Recipe model
 

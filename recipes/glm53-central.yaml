@@ -4,6 +4,7 @@ common:
   env:
     GLOO_SOCKET_IFNAME: '@NIC_NAME'
   args:
+    data-parallel-size: 1
     enable-prefix-caching: false
     safetensors-load-strategy: prefetch
     enable-auto-tool-choice: null
