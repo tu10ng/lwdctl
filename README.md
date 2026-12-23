@@ -20,6 +20,24 @@ The DSV4 LWD scripts include three host-wide sysctl settings. They are **off by 
 
 `validate` checks the selected profile, duplicate YAML keys, deployment counts and selected argument constraints. It does not load the installed vLLM or probe network devices. Check each generated script separately with `for s in dist/*/start_*.sh; do bash -n "$s" || exit 1; done`.
 
+## One-off experiments
+
+From the lwdctl checkout, short names default to local `origin/main` in both sibling repos. A YAML path keeps the original unlocked default. Use `--target v032` or explicit refs for other revisions.
+
+```bash
+uv run lwdctl generate dsv4 --hosts 194-189 --cloud-dp 4
+uv run lwdctl generate dsv4 --centralized --hosts 18-232 --cloud-tp 8 --cloud-dp 2 -o dist/control
+uv run lwdctl generate glm53 --lwd --hosts 194-189 --profile apc --no-early-recv \
+  --set common.args.max-num-seqs=256 --set instances.cloud.env.VLLM_LWD_LOG_LEVEL=DEBUG -o dist/run1
+uv run lwdctl inspect dsv4 --set deployment.clouds.0.dp=2
+```
+
+DSV4 and GLM53 support both modes and both pairs. Centralized uses only the cloud. The selected machine supplies device lists, NICs and library paths. A host's `model_paths` can remap a baseline model path per role. Check weights on new machines; use `--set instances.edge.model=/path` if needed. Qwen36 and DSV4.1 keep their manual LWD recipes; use short names and `--set`, not `--hosts` or parallel shortcuts. An explicit YAML path never switches recipes.
+
+For selectable hosts, DP defaults to 1. Without explicit TP the generator divides visible cloud devices evenly across DP; `--cloud-dp` alone recomputes TP. Explicit TP can use fewer devices. This is a placement calculation, not a model compatibility guarantee.
+
+Order: machine defaults, recipe, profile, shortcuts, repeated `--set` in order. Values use YAML types; `null` removes a key at that layer. Use `.0` for the first list element. Role-specific settings still override common settings. `--early-recv` and `--no-early-recv` apply to LWD only. Short names write to `dist/<recipe>/<pair-or-manual>/<target>`; use distinct `-o` directories for different experiments on the same combination. No source YAML is modified.
+
 ## Target revisions
 
 ```bash

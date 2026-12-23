@@ -11,8 +11,11 @@ from typing import Any
 
 import yaml
 
+from lwdctl.choices import Choices, add_options, host_file, recipe_file
 from lwdctl.topology import check_host_pair, compile_host
 from lwdctl.versions import TARGETS, adapt_layout, manifest_for
+
+DEFAULT_CHOICES = Choices()
 
 
 def unique_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode) -> dict[str, Any]:
@@ -116,8 +119,32 @@ def shell_env(name: str, value: Any) -> str:
     return f"export {name}={shlex.quote(text)}"
 
 
-def prepare(recipe_path: Path, profile: str | None = None) -> dict[str, Any]:
+def prepare(
+    recipe_path: Path, profile: str | None = None, choices: Choices = DEFAULT_CHOICES
+) -> dict[str, Any]:
     cfg = load(recipe_path)
+    mode = cfg.get("mode", "lwd")
+    if choices.mode and choices.mode != mode:
+        raise ValueError(
+            "mode conflicts with explicit recipe path; use a model name to switch modes"
+        )
+    if choices.hosts is not None and "hosts" not in cfg:
+        raise ValueError("--hosts needs a host-selectable recipe, not a manual layout")
+    if "hosts" in cfg:
+        if choices.hosts is not None:
+            cfg["hosts"] = choices.hosts
+        machine = load(host_file(recipe_path, cfg["hosts"], mode == "centralized"))
+        paths = machine.pop("model_paths", {}).get(
+            cfg.get("common", {}).get("model"), {}
+        )
+        for role, path in paths.items():
+            machine["instances"][role]["model"] = path
+        if mode == "centralized":
+            cloud = machine["instances"]["cloud"]
+            cloud.setdefault("defaults", {})["CLOUD_DEVICES"] = cloud["env"][
+                "ASCEND_RT_VISIBLE_DEVICES"
+            ]
+        cfg = deep_merge(machine, cfg)
     if profile:
         selected = cfg.get("profiles", {}).get(profile)
         if selected is None:
@@ -145,7 +172,7 @@ def prepare(recipe_path: Path, profile: str | None = None) -> dict[str, Any]:
     for profile_spec in cfg.get("profiles", {}).values():
         if contains_null(profile_spec):
             raise ValueError("null is only valid to remove an inherited recipe value")
-    mode = cfg.get("mode", "lwd")
+    choices.apply(cfg, UniqueSafeLoader)
     if mode not in ("lwd", "centralized"):
         raise ValueError(f"unsupported deployment mode: {mode}")
     common = deep_merge(
@@ -222,10 +249,21 @@ def prepare(recipe_path: Path, profile: str | None = None) -> dict[str, Any]:
 
 
 def _resolve_bundle(
-    recipe: Path, profile: str | None, **versions: Any
+    recipe: Path,
+    profile: str | None,
+    choices: Choices = DEFAULT_CHOICES,
+    **versions: Any,
 ) -> tuple[dict, dict]:
-    cfg = prepare(recipe, profile)
+    cfg = prepare(recipe, profile, choices)
     manifest = manifest_for(cfg, recipe, profile, **versions)
+    if "hosts" in cfg:
+        args = cfg["instances"]["cloud"]["args"]
+        manifest.update(
+            hosts=cfg["hosts"],
+            mode=cfg.get("mode", "lwd"),
+            cloud_tp=args["tensor-parallel-size"],
+            cloud_dp=args["data-parallel-size"],
+        )
     if cfg.get("layout"):
         cfg["layout"] = adapt_layout(cfg["layout"], manifest["capabilities"])
     return cfg, manifest
@@ -340,7 +378,11 @@ def main() -> int:
     for cmd in ("validate", "generate", "inspect"):
         x = sub.add_parser(cmd)
         x.add_argument("recipe")
-        x.add_argument("-o", "--output", default="dist")
+        x.add_argument(
+            "-o",
+            "--output",
+            help="bundle directory (default: dist for explicit paths, dist/<recipe>/<hosts>/<target> for short names)",
+        )
         x.add_argument("--profile")
         x.add_argument(
             "--target", choices=TARGETS, help="default Git refs for both repos"
@@ -351,13 +393,30 @@ def main() -> int:
         x.add_argument(
             "--ascend-repo", type=Path, help="local repo (default: ../vllm-ascend)"
         )
+        add_options(x)
     args = p.parse_args()
     try:
-        recipe = Path(args.recipe)
+        recipe = recipe_file(args.recipe, args.mode)
+        choices = Choices(
+            args.mode,
+            args.hosts,
+            args.cloud_tp,
+            args.cloud_dp,
+            args.early_recv,
+            tuple(args.overrides),
+        )
+        target = args.target
+        if (
+            recipe != Path(args.recipe)
+            and args.vllm_ref is None
+            and args.ascend_ref is None
+        ):
+            target = target or "main"
         cfg, manifest = _resolve_bundle(
             recipe,
             args.profile,
-            target=args.target,
+            choices,
+            target=target,
             vllm_ref=args.vllm_ref,
             ascend_ref=args.ascend_ref,
             vllm_repo=args.vllm_repo,
@@ -379,12 +438,20 @@ def main() -> int:
                 cfg = {"manifest": manifest, "config": cfg}
             print(yaml.safe_dump(cfg, sort_keys=False))
         else:
-            files = _render(cfg, Path(args.output), manifest)
+            out = Path(args.output or "dist")
+            if args.output is None and recipe != Path(args.recipe):
+                out = (
+                    out
+                    / recipe.stem
+                    / manifest.get("hosts", "manual")
+                    / manifest["target"]
+                )
+            files = _render(cfg, out, manifest)
             print(
                 json.dumps({"generated": [str(x) for x in files]}, ensure_ascii=False)
             )
         return 0
-    except (OSError, ValueError, yaml.YAMLError) as exc:
+    except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
         print(f"lwdctl: {exc}", file=sys.stderr)
         return 2
 

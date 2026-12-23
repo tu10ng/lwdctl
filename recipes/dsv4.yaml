@@ -1,7 +1,5 @@
-extends: [lwd.yaml, models/dsv4.yaml, hosts/194-189.yaml]
-deployment:
-  edges: [{tp: 1}]
-  clouds: [{tp: 8, dp: 1}]
+extends: [lwd.yaml, models/dsv4.yaml]
+hosts: 194-189
 layout:
   feature_ctrl: {enable_early_recv: true}
 common:
@@ -9,12 +7,12 @@ common:
   env:
     GLOO_SOCKET_IFNAME: lo
     VLLM_ASCEND_ENABLE_FLASHCOMM1: 1
-  prepend: {LD_LIBRARY_PATH: /home/a00954194/ucx/ucx/lib}
   args:
     master-port: 29525
     safetensors-load-strategy: prefetch
 instances:
   edge:
+    env: {VLLM_ASCEND_ENABLE_FLASHCOMM1: 0}
     args: {port: 9725}
   cloud:
     args: {port: 7500}

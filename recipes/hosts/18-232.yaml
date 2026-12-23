@@ -1,4 +1,7 @@
 extends: cloud-232.yaml
+model_paths:
+  /weight/GLM-5.3-Flash-w8a8:
+    edge: /home/extra/GLM-5.3-Flash-w8a8
 common:
   args: {master-addr: &edge_ip 18.32.1.2}
 instances:

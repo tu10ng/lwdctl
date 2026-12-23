@@ -1,8 +1,7 @@
-extends: [lwd.yaml, models/glm53.yaml, hosts/18-232.yaml]
+extends: [lwd.yaml, models/glm53.yaml]
+hosts: 18-232
 deployment:
   scene: edge_share
-  edges: [{tp: 1}]
-  clouds: [{tp: 16, dp: 1}]
 layout:
   feature_ctrl: {enable_early_recv: true}
 common:
@@ -15,8 +14,6 @@ common:
 instances:
   edge:
     role: edge
-    model: /home/extra/GLM-5.3-Flash-w8a8
-    env: {VLLM_HOST_IP: 18.32.1.2, ASCEND_RT_VISIBLE_DEVICES: 0}
     args: {port: 9725, api-server-count: 1, compilation-config: {cudagraph_mode: NONE}}
   cloud:
     args: {port: 8998}
