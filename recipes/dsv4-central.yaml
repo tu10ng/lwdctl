@@ -3,14 +3,8 @@ hosts: 194-189
 mode: centralized
 common:
   env:
-    VLLM_USE_V2_MODEL_RUNNER: 1
     GLOO_SOCKET_IFNAME: '@NIC_NAME'
     TP_SOCKET_IFNAME: '@NIC_NAME'
     HCCL_IF_IP: '@VLLM_HOST_IP'
   args:
     port: 8765
-    safetensors-load-strategy: null
-    model-loader-extra-config: {enable_multithread_load: true, num_threads: 128}
-instances:
-  cloud:
-    args: {speculative-config: {num_speculative_tokens: 1, method: mtp}}

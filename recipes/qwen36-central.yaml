@@ -1,10 +1,3 @@
 extends: models/qwen36.yaml
 mode: centralized
 hosts: 194-189
-common:
-  env: {VLLM_USE_V2_MODEL_RUNNER: 1}
-  args:
-    host: 0.0.0.0
-    trust-remote-code: true
-    enable-prefix-caching: false
-    max-num-batched-tokens: 8192

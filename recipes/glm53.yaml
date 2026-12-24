@@ -6,7 +6,6 @@ common:
     GLOO_SOCKET_IFNAME: lo
   args:
     master-port: 29998
-    safetensors-load-strategy: prefetch
 instances:
   edge:
     role: edge

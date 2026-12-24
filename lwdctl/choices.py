@@ -7,6 +7,11 @@ from pathlib import Path
 
 import yaml
 
+PACKAGE = Path(__file__).resolve().parent
+RECIPES = PACKAGE / "recipes"
+if not RECIPES.is_dir():
+    RECIPES = PACKAGE.parent / "recipes"
+
 
 def add_options(parser: ArgumentParser) -> None:
     mode = parser.add_mutually_exclusive_group()
@@ -29,7 +34,9 @@ def add_options(parser: ArgumentParser) -> None:
     placement.add_argument("--hosts", help="edge IDs-cloud IDs, e.g. 194,18-189,232")
     parser.add_argument("--data-plane", choices=("host", "device"))
     parser.add_argument("--scene", choices=("lwd_cluster", "edge_share"))
-    parser.add_argument("--cloud-tp", type=int)
+    parser.add_argument("--max-model-len", type=int)
+    parser.add_argument("--apc", action=BooleanOptionalAction)
+    parser.add_argument("--cloud-tp", type=int, help="override only TP; DP stays fixed")
     parser.add_argument("--cloud-dp", type=int)
     parser.add_argument("--early-recv", action=BooleanOptionalAction)
     parser.add_argument(
@@ -39,23 +46,27 @@ def add_options(parser: ArgumentParser) -> None:
 
 def recipe_file(name: str, mode: str | None) -> Path:
     path = Path(name)
-    if path.suffix or path.parent != Path(".") or path.is_file():
+    if path.suffix or path.parent != Path("."):
         return path
     if not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
         raise ValueError("expected a model name or recipe path")
     stem = name.removesuffix("-central") if mode else name
     if mode == "centralized":
         stem += "-central"
-    path = Path("recipes") / f"{stem}.yaml"
+    path = RECIPES / f"{stem}.yaml"
     if not path.is_file():
         raise ValueError(
-            f"no recipe {path}; run from the lwdctl checkout or supply a YAML path"
+            f"no recipe {path}; check the short name or supply a YAML path"
         )
     return path
 
 
 def host_files(
-    recipe: Path, hosts: str, central: bool, dynamic: bool = False
+    recipe: Path,
+    hosts: str,
+    central: bool,
+    dynamic: bool = False,
+    host_dir: Path | None = None,
 ) -> dict[str, list[Path]]:
     if dynamic:
         if not isinstance(hosts, str) or not re.fullmatch(
@@ -69,9 +80,9 @@ def host_files(
         ):
             raise ValueError("expected edge IDs-cloud IDs, e.g. 194,18-189,232")
         groups = zip(("edge", "cloud"), hosts.split("-"))
-    root = next(
+    root = host_dir or next(
         (p / "hosts" for p in recipe.resolve().parents if (p / "hosts").is_dir()),
-        Path("recipes/hosts"),
+        RECIPES / "hosts",
     )
     result = {}
     for role, group in groups:
@@ -98,6 +109,10 @@ def _override(cfg: dict, expression: str, loader: type) -> None:
         raise ValueError(f"unknown instance override: {path}")
     if keys[0] not in cfg and keys[0] != "common":
         raise ValueError(f"no {keys[0]} in this recipe")
+    if "args" in keys:
+        index = keys.index("args") + 1
+        if index < len(keys):
+            keys[index] = keys[index].replace("_", "-")
     value = yaml.load(raw, Loader=loader)
     obj = cfg
     for key in keys[:-1]:
@@ -129,8 +144,16 @@ class Choices:
     name: str | None = None
     cloud_cidrs: tuple[str, ...] = ()
     data_plane: str | None = None
+    max_model_len: int | None = None
+    apc: bool | None = None
 
     def apply(self, cfg: dict, loader: type) -> None:
+        if self.max_model_len is not None:
+            if self.max_model_len < 1:
+                raise ValueError("--max-model-len must be positive")
+            cfg["common"]["args"]["max-model-len"] = self.max_model_len
+        if self.apc is not None:
+            cfg["common"]["args"]["enable-prefix-caching"] = self.apc
         central = cfg.get("mode") == "centralized"
         if self.dynamic:
             plan = cfg["deployment"]
@@ -166,8 +189,6 @@ class Choices:
             for node in nodes:
                 if self.cloud_dp is not None:
                     node["data-parallel-size" if central else "dp"] = self.cloud_dp
-                    if self.cloud_tp is None:
-                        node.pop("tensor-parallel-size" if central else "tp", None)
                 if self.cloud_tp is not None:
                     node["tensor-parallel-size" if central else "tp"] = self.cloud_tp
         for expression in self.overrides:
@@ -178,42 +199,30 @@ class Choices:
             for key in ("tensor-parallel-size", "data-parallel-size"):
                 if key in cfg["common"].get("args", {}):
                     args.setdefault(key, cfg["common"]["args"].pop(key))
-            cloud_parallel(
-                cloud,
-                args,
-                "tensor-parallel-size",
-                "data-parallel-size",
-                sizes=cfg.get("cloud_tp_sizes"),
-            )
+            cloud_parallel(cloud, args, cfg, central=True)
 
 
 def cloud_parallel(
-    cloud: dict,
-    node: dict,
-    tp: str = "tp",
-    dp: str = "dp",
-    *,
-    sizes: list[int] | None = None,
+    cloud: dict, node: dict, cfg: dict, *, central: bool = False
 ) -> None:
+    defaults = cfg.get("cloud_parallel", {})
+    tp = node.setdefault(
+        "tensor-parallel-size" if central else "tp", defaults.get("tp")
+    )
+    dp = node.setdefault("data-parallel-size" if central else "dp", defaults.get("dp"))
+    if any(type(n) is not int or n < 1 for n in (tp, dp)):
+        raise ValueError("recipe cloud_parallel.tp and dp must be positive integers")
+    sizes = cfg.get("cloud_tp_sizes")
+    if sizes and tp not in sizes:
+        raise ValueError(f"cloud TP must be one of {sizes} for this model")
     visible = cloud.get("env", {}).get("ASCEND_RT_VISIBLE_DEVICES")
     if visible == "@CLOUD_DEVICES":
         visible = cloud.get("defaults", {}).get("CLOUD_DEVICES")
     ids = [item.strip() for item in str(visible).split(",")]
-    count = len(ids)
-    if not all(item.isdecimal() for item in ids) or len(set(ids)) != count:
+    if not all(item.isdecimal() for item in ids) or len(set(ids)) != len(ids):
         raise ValueError("expected distinct numeric cloud device IDs")
-    size = node.setdefault(dp, 1)
-    if type(size) is not int or size < 1:
-        raise ValueError("cloud DP must be a positive integer")
-    if tp not in node:
-        if count % size:
-            raise ValueError(
-                f"{count} devices cannot be split evenly across DP={size}; specify --cloud-tp"
-            )
-        node[tp] = count // size
-        if sizes:
-            node[tp] = max((n for n in sizes if n <= node[tp]), default=0)
-    if sizes and node[tp] not in sizes:
-        raise ValueError(f"cloud TP must be one of {sizes} for this model")
-    if type(node[tp]) is not int or node[tp] < 1 or node[tp] * size > count:
-        raise ValueError(f"cloud TP x DP must fit {count} visible devices")
+    if tp * dp > len(ids):
+        raise ValueError(
+            f"cloud TP={tp} x DP={dp} needs {tp * dp} devices, only {len(ids)} visible; "
+            "TP and DP are independent; specify --cloud-tp / --cloud-dp explicitly"
+        )

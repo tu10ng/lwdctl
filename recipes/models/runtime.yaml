@@ -1,0 +1,14 @@
+common:
+  env:
+    VLLM_USE_V2_MODEL_RUNNER: 1
+  args:
+    host: 0.0.0.0
+    pipeline-parallel-size: 1
+    trust-remote-code: true
+    max-num-batched-tokens: 8192
+    enable-prefix-caching: false
+profiles:
+  apc:
+    args: {enable-prefix-caching: true}
+  no-apc:
+    args: {enable-prefix-caching: false}

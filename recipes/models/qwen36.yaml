@@ -1,3 +1,5 @@
+extends: runtime.yaml
+cloud_parallel: {tp: 4, dp: 1}
 common:
   model: /weight/Qwen3.6-27B
   defaults:
@@ -28,7 +30,7 @@ common:
     max-model-len: 262144
     max-num-seqs: 150
     async-scheduling: true
-    mm_processor_cache_type: shm
+    mm-processor-cache-type: shm
     mm-processor-cache-gb: 0
     additional-config: {enable_cpu_binding: true}
 instances:

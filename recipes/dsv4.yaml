@@ -7,7 +7,6 @@ common:
     VLLM_ASCEND_ENABLE_FLASHCOMM1: 1
   args:
     master-port: 29525
-    safetensors-load-strategy: prefetch
 instances:
   edge:
     env: {VLLM_ASCEND_ENABLE_FLASHCOMM1: 0}

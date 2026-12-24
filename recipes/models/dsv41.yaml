@@ -1,5 +1,7 @@
 cloud_tp_sizes: [1, 2, 4, 8]
 share_engram_on_dp: true
+extends: runtime.yaml
+cloud_parallel: {tp: 8, dp: 1}
 common:
   defaults: {VLLM_LOGGING_LEVEL: INFO, VLLM_ENGINE_READY_TIMEOUT_S: 3600}
   env:

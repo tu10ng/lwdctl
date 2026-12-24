@@ -4,6 +4,34 @@
 
 The generated Bash files are the delivery artifact and the final launch path. The generator does not start vLLM directly.
 
+## Run inside an existing container
+
+Install once (`uv tool install /home/nightshift/lwdctl`), or use `uv run --project /home/nightshift/lwdctl lwdctl` from any directory. Short names use the bundled recipes, not the current directory. A YAML path and output directories remain relative to the caller.
+
+Create `~/.config/lwdctl/environment.yaml` once, or select a file with `--env PATH` > `$LWDCTL_ENV` > that default. Example for the 194/189 environment:
+
+```yaml
+repos:
+  vllm: /vllm-workspace/vllm
+  vllm-ascend: /vllm-workspace/vllm-ascend
+remote: lwd             # only for --target main/v032
+target: local           # default when an environment is supplied
+hosts: 194-189          # optional; CLI placement wins
+# host_dir: ./hosts     # optional replacement inventory
+# weights_root: /models # optional shared root; keeps each checkpoint basename
+```
+
+Repository and inventory paths are read by the generator, relative to the environment file if not absolute. `weights_root` is a target container path, not a generator path. Omit it to keep the existing per-role locations. Repository paths select code to inspect, not the interpreter or PYTHONPATH on a remote node. Ensure both nodes run matching sources. The environment file is personal; don't commit it.
+
+```bash
+lwdctl generate dsv41 -o dist/base
+lwdctl generate dsv41 --centralized -o dist/control
+lwdctl generate dsv41 --cloud-tp 2 --cloud-dp 4 --max-model-len 262144 -o dist/dp4
+lwdctl generate dsv4 --apc -o dist/apc
+```
+
+Compare `manifest.yaml` → `intent` for explicit choices (including false flags and ordered `--set`), then check sources, hosts, `resolved.yaml` (per-instance model, launch arguments, environment and shell defaults) and `topology.yaml` (LWD only). These are **generation-time** values; shell substitutions, optional sysctl and runtime defaults are not measured. Do not put secrets in overrides or share bundles containing sensitive environment settings.
+
 ## Current commands
 
 ```bash
@@ -22,19 +50,19 @@ The DSV4 LWD scripts include three host-wide sysctl settings. They are **off by 
 
 ## One-off experiments
 
-From the lwdctl checkout, short names default to local `origin/main` in both sibling repos. A YAML path keeps the original unlocked default. Use `--target v032` or explicit refs for other revisions.
+Without an environment, short names default to local `origin/main` in both sibling repos. A YAML path keeps the original unlocked default. Use `--target v032` or explicit refs for other revisions.
 
 ```bash
-uv run lwdctl generate dsv4 --hosts 194-189 --cloud-dp 4
+uv run lwdctl generate dsv4 --hosts 194-189 --cloud-tp 2 --cloud-dp 4
 uv run lwdctl generate dsv4 --centralized --hosts 18-232 --cloud-tp 8 --cloud-dp 2 -o dist/control
-uv run lwdctl generate glm53 --lwd --hosts 194-189 --profile apc --no-early-recv \
+uv run lwdctl generate glm53 --lwd --hosts 18-232 --profile apc --no-early-recv \
   --set common.args.max-num-seqs=256 --set instances.cloud.env.VLLM_LWD_LOG_LEVEL=DEBUG -o dist/run1
-uv run lwdctl inspect dsv4 --set deployment.clouds.0.dp=2
+uv run lwdctl inspect dsv4 --set deployment.clouds.0.tp=4 --set deployment.clouds.0.dp=2
 ```
 
-DSV4, GLM53, DSV4.1 and Qwen36 support both modes and both pairs. Centralized uses only the cloud. The selected machine supplies device lists, NICs and library paths. A host's `model_paths` can remap a baseline model path per role. Check weights on new machines; use `--set instances.edge.model=/path` if needed. Qwen36 defaults to four visible cloud devices. An explicit YAML path never switches recipes.
+All four models support both modes subject to resource limits. Centralized uses only the cloud. The selected machine supplies device lists, NICs and library paths. A host's `model_paths` can remap a baseline model path per role. Check weights on new machines; use `--set instances.edge.model=/path` if needed. Qwen36 defaults to four visible cloud devices. An explicit YAML path never switches recipes.
 
-For selectable hosts, DP defaults to 1. Without explicit TP the generator divides visible cloud devices evenly across DP; `--cloud-dp` alone recomputes TP. Explicit TP can use fewer devices. This is a placement calculation, not a model compatibility guarantee.
+Each model recipe defines `cloud_parallel: {tp: ..., dp: ...}` shared by centralized and LWD. Defaults: DSV4 and DSV4.1 TP8, Qwen36 TP4, GLM53 TP16 (232); all DP1. Changing hosts or DP **never** resizes TP. Insufficient visible devices cause an error, not an automatic adjustment. Override both explicitly when needed. `--max-model-len` and `--apc` / `--no-apc` override common model arguments. Generation does not guarantee model compatibility: DSV4 Hash routing on ae21874881 rejects DP>1. Use a separate recipe for a different quantized checkpoint, not automatic hardware selection.
 
 Order: machine defaults, recipe, profile, shortcuts, repeated `--set` in order. Values use YAML types; `null` removes a key at that layer. Use `.0` for the first list element. Role-specific settings still override common settings. `--early-recv` and `--no-early-recv` apply to LWD only. Short names write to `dist/<recipe>/<pair-or-custom>/<target>`; use distinct `-o` directories for different experiments on the same combination. No source YAML is modified.
 
@@ -47,7 +75,9 @@ uv run lwdctl inspect recipes/dsv4.yaml --vllm-ref 0c34d33ed5 --ascend-ref 4388c
 uv run lwdctl validate recipes/dsv4.yaml --target v032 --ascend-ref HEAD
 ```
 
-`main` and `v032` select local `origin/main` and `origin/releases/v0.32.0` respectively in both repositories. A per-repo branch, tag or SHA overrides the preset. Without a preset supply both refs or neither. Paths default to `../vllm` and `../vllm-ascend` relative to the working directory; override with `--vllm-repo` and `--ascend-repo`. Update local refs yourself if needed. No checkout or fetch is requested; uncommitted edits are not included.
+`--target local` reads the actual vLLM working-tree topology, including uncommitted edits. Both repositories record HEAD, worktree path and dirty status; the topology digest identifies the inspected bytes. This is not a backup of dirty changes. Explicit `--vllm-ref HEAD --ascend-ref HEAD` instead selects committed files. An explicit pair of refs bypasses the environment target.
+
+`main` and `v032` select local `origin/main` and `origin/releases/v0.32.0` respectively in both repositories (replace `origin` via environment `remote`). A per-repo branch, tag or SHA overrides the preset. Without a preset supply both refs or neither. Paths default to `../vllm` and `../vllm-ascend` relative to the lwdctl checkout for source installs; override with `--vllm-repo` and `--ascend-repo`. Update local refs yourself if needed. No checkout or fetch is requested; revision targets exclude uncommitted edits.
 
 Each generation writes `manifest.yaml` with the preset, effective refs, full commits, profile and detected capabilities. For explicit paths without refs or a preset it records `unlocked` and requires no Git repositories. With revisions, `inspect` returns `manifest` and `config`; `validate` includes the manifest in its JSON. Use separate output directories for different bundles.
 
@@ -56,18 +86,18 @@ For LWD, the generator reads topology dataclass fields from the selected vLLM co
 ## Centralized comparisons
 
 ```bash
-uv run lwdctl generate dsv41 --centralized --hosts 194-189 --cloud-dp 2
+uv run lwdctl generate dsv41 --centralized --hosts 194-189 --cloud-tp 4 --cloud-dp 2
 uv run lwdctl generate qwen36 --centralized --hosts 194-189
 ```
 
-These local comparison recipes retain the cloud checkpoint and speculative decoding parameters (DSpark or MTP) without topology, LWD config or UCX settings. They are not upstream hardware benchmarks. Qwen36 defaults to four visible devices in both modes. For DSV4.1 the automatic cloud TP is capped at the largest fitting Engram size (1, 2, 4 or 8); on 16 devices use DP2 x TP8 or DP4 x TP4 to use all devices. Multi-DP DSV4.1 defaults to `engram-config.dp_shared_memory=true`; check shared IPC and available `/dev/shm`. DP1 does not set this flag.
+These local comparison recipes retain the cloud checkpoint and speculative decoding parameters (DSpark or MTP) without topology, LWD config or UCX settings. They are not upstream hardware benchmarks. Qwen36 defaults to four visible devices in both modes. For DSV4.1 valid Engram TP sizes are 1, 2, 4 or 8; on 16 devices use DP2 x TP8 or DP4 x TP4 to use all devices. Multi-DP DSV4.1 defaults to `engram-config.dp_shared_memory=true`; check shared IPC and available `/dev/shm`. DP1 does not set this flag.
 
 ## Static device data plane
 
 ```bash
-uv run lwdctl generate dsv4 --data-plane device --hosts 194-189 --cloud-dp 4
-uv run lwdctl generate qwen36 --data-plane device --scene edge_share --hosts 194-189,232 --cloud-dp 2
-uv run lwdctl generate glm53 --data-plane device --hosts 194,18-189,232 --cloud-dp 2
+uv run lwdctl generate dsv4 --data-plane device --hosts 194-189 --cloud-tp 2 --cloud-dp 4
+uv run lwdctl generate qwen36 --data-plane device --scene edge_share --hosts 194-189,232 --cloud-tp 2 --cloud-dp 2
+uv run lwdctl generate glm53 --data-plane device --hosts 194,18-189,232 --cloud-tp 4 --cloud-dp 2
 ```
 
 `--data-plane host` is the default. Device mode builds one HCCL world: physical edges first, then each cloud in selection order, then its DP and TP indices. Edge DP rows and attached frontends reuse the physical edge allocation. In the first example the edge owns rank 0 and the four cloud DPs own 1–2, 3–4, 5–6 and 7–8. Unlike host mode, the layout therefore depends on effective TP as well as DP. No host buffers, UCX configuration, host QoS or `data_port` are generated. Control listeners remain; multi-instance `lwd_cluster` also uses coordination. All scripts share the first edge launch address and master port. Verify cross-host NICs, HCCL connectivity, Gloo and master port access before launching; use role or per-node launch overrides if needed. Only static PCP=1 is generated. Dynamic membership is host-only. Default output adds a `device` subdirectory after any scene suffix.
@@ -86,7 +116,7 @@ deployment:
 uv run lwdctl generate recipes/examples/dsv4-dp4.yaml --target main -o dist/dp4
 ```
 
-`deployment.edges` and `deployment.clouds` each contain one mapping per selected machine in CLI order. Lists replace inherited lists. DP and edge TP default to 1. Omit `host` to use the machine transport address before any launch-network overrides, or set it to a concrete LWD transport address (which may differ from the launch IP). The generator fills missing role scripts from `common` and numbers each role independently from 0. Put TP/DP in the deployment only, not in launch args. The generator checks literal visible-device lists, not hardware or model capacity.
+`deployment.edges` and `deployment.clouds` each contain one mapping per selected machine in CLI order. Lists replace inherited lists. Edge TP and DP default to 1; cloud sizes inherit the recipe. Omit `host` to use the machine transport address before any launch-network overrides, or set it to a concrete LWD transport address (which may differ from the launch IP). The generator fills missing role scripts from `common` and numbers each role independently from 0. Put TP/DP in the deployment only, not in launch args. The generator checks literal visible-device lists, not hardware or model capacity.
 
 The edge **launches with DP 1**. Both topology lists have `cloud.dp` logical entries, with ports only on the cloud. `deployment.ctrl_port` defaults to 5558; `deployment.data_port` defaults to the control base plus `max(2, cloud.dp)`. Each range increments by one per DP. For DP4 the ports are 5558–5561 and 5562–5565. Set both bases explicitly if the machine reserves other ports. No live availability probe is performed.
 
@@ -95,20 +125,20 @@ All models share `recipes/lwd.yaml`: `deployment.scene` defaults to `lwd_cluster
 ### Multiple independent machines
 
 ```bash
-uv run lwdctl generate dsv4 --hosts 194-189,232 --cloud-dp 4
-uv run lwdctl generate glm53 --hosts 194,18-232 --cloud-dp 2
-uv run lwdctl generate dsv4 --hosts 194,18-189,232 --cloud-dp 4 \
-  --set deployment.clouds.1.tp=2 --set deployment.edges.1.launch.model=/path/to/weights
+uv run lwdctl generate dsv4 --hosts 194-189,232 --cloud-tp 2 --cloud-dp 4
+uv run lwdctl generate glm53 --hosts 194,18-232 --cloud-tp 4 --cloud-dp 2
+uv run lwdctl generate dsv4 --hosts 194,18-189,232 --cloud-tp 2 --cloud-dp 4 \
+  --set deployment.clouds.1.tp=4 --set deployment.edges.1.launch.model=/path/to/weights
 ```
 
 `--hosts` selects comma-separated edges before `-` and clouds after it. Each ID resolves to `recipes/hosts/<role>-<id>.yaml`. Check transport reachability, NICs and weights before combining machines from different networks. A role with one instance keeps `start_edge.sh` or `start_cloud.sh`; otherwise run `start_edge_0.sh`, `start_edge_1.sh`, etc. on the corresponding hosts, each beside the same topology. The manifest lists launch addresses, IDs and parallel sizes for multi-instance bundles. Each independent process group defaults to its own launch IP for `master-addr` in multi-instance mode. Single pairs retain the edge rendezvous.
 
-`lwd_cluster` connects every edge to every cloud. All clouds must use the same DP, but TP is calculated per machine. `--cloud-tp` and `--cloud-dp` apply to all clouds; indexed deployment overrides apply last. Use `instances.cloud` for a shared role template and `deployment.clouds.1.launch` for the second cloud's launch settings. Multi-instance generation enables coordination on every instance, using `placement_only` on edges (no tenant key or prefix-hit scoring). Each cloud DP also listens on `deployment.coord_port + dp_idx`, defaulting to the first port after both other ranges (5566–5569 for DP4). Open these ports only to trusted peers.
+`lwd_cluster` connects every edge to every cloud. All clouds must use the same DP, but TP may be explicitly overridden per machine. `--cloud-tp` and `--cloud-dp` apply to all clouds; indexed deployment overrides apply last. Use `instances.cloud` for a shared role template and `deployment.clouds.1.launch` for the second cloud's launch settings. Multi-instance generation enables coordination on every instance, using `placement_only` on edges (no tenant key or prefix-hit scoring). Each cloud DP also listens on `deployment.coord_port + dp_idx`, defaulting to the first port after both other ranges (5566–5569 for DP4). Open these ports only to trusted peers.
 
 ### Shared edge engine (static)
 
 ```bash
-uv run lwdctl generate qwen36 --scene edge_share --hosts 194-189,232 --cloud-dp 2
+uv run lwdctl generate qwen36 --scene edge_share --hosts 194-189,232 --cloud-tp 2 --cloud-dp 2
 ```
 
 Select **one** physical edge and up to eight distinct clouds. Each logical edge connects only to the cloud with the same index. Copy the same topology to every machine. Start each cloud on its own host; on the edge run `start_edge_0.sh` (primary) and `start_edge_1.sh` (attached frontend) in separate terminals without waiting for the primary to finish initialization. Only the primary starts the engine. A single cloud keeps the original unsuffixed scripts. Every cloud DP has a coordination listener, including single-pair edge_share.
@@ -118,13 +148,13 @@ HTTP ports start at the edge recipe port and increment by frontend index. For ex
 ### Dynamic membership (one independent bundle per host)
 
 ```bash
-uv run lwdctl generate qwen36 --dynamic cloud-189 --cloud-dp 2
+uv run lwdctl generate qwen36 --dynamic cloud-189 --cloud-tp 2 --cloud-dp 2
 uv run lwdctl generate qwen36 --dynamic edge-194 --cloud-cidr 189.32.1.2/32
 ```
 
 Use the local script and topology together on **that node only**. The cloud declares its own DPs, not an edge inventory. The edge only declares local DP0; repeat `--cloud-cidr` for approved cloud transport ranges (up to 1024 addresses total). The generator makes no network connections. Discovery is performed by the LWD runtime. Only use trusted networks; member names and candidate ranges are not authentication. By default cloud DP0 listens for coordination on 18000 and subsequent DPs increment by one. For a different base use `--set deployment.coord_port=18020` on the cloud and `--set deployment.discovery.coord_ports=[18020]` on the edge. Edges use placement-only coordination. No external gateway is configured.
 
-`--dynamic` replaces `--hosts`; the member name defaults to the host ID, e.g. `cloud-189`. Use `--name` for an explicit unique identity and `-o` for separate experiments. Both scenes use independent engines in dynamic mode, **not** static frontend attachment. Use the same scene on peers. Dynamic membership requires host in_process and defaults to target main even with a recipe path. Output defaults to `dist/<recipe>/<role-id>/<target>` with the same scene suffix as static mode.
+`--dynamic` replaces `--hosts`; the member name defaults to the host ID, e.g. `cloud-189`. Use `--name` for an explicit unique identity and `-o` for separate experiments. Both scenes use independent engines in dynamic mode, **not** static frontend attachment. Use the same scene on peers. Dynamic membership requires host in_process and without an environment defaults to target main even with a recipe path. Output defaults to `dist/<recipe>/<role-id>/<target>` with the same scene suffix as static mode.
 
 ## Recipe model
 

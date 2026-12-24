@@ -7,16 +7,19 @@ import json
 import shlex
 import sys
 from copy import deepcopy
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 import yaml
 
 from lwdctl.choices import Choices, add_options, cloud_parallel, host_files, recipe_file
+from lwdctl.environment import Environment
 from lwdctl.topology import check_launch, compile_topology
 from lwdctl.versions import TARGETS, adapt_layout, manifest_for
 
 DEFAULT_CHOICES = Choices()
+DEFAULT_ENVIRONMENT = Environment()
 
 
 def unique_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode) -> dict[str, Any]:
@@ -187,14 +190,17 @@ def _expand_hosts(cfg: dict, files: dict, common: dict) -> None:
                 if "MASTER_ADDR" in spec["env"]:
                     spec["env"]["MASTER_ADDR"] = spec["args"]["master-addr"]
             if files and role == "cloud":
-                cloud_parallel(spec, node, sizes=cfg.get("cloud_tp_sizes"))
+                cloud_parallel(spec, node, cfg)
             name = role if len(nodes) == 1 else f"{role}_{index}"
             instances[name] = spec
     cfg["instances"] = instances
 
 
 def prepare(
-    recipe_path: Path, profile: str | None = None, choices: Choices = DEFAULT_CHOICES
+    recipe_path: Path,
+    profile: str | None = None,
+    choices: Choices = DEFAULT_CHOICES,
+    environment: Environment = DEFAULT_ENVIRONMENT,
 ) -> dict[str, Any]:
     cfg = load(recipe_path)
     mode = cfg.get("mode", "lwd")
@@ -208,11 +214,15 @@ def prepare(
         if mode != "lwd" or choices.hosts is not None:
             raise ValueError("--dynamic requires LWD and replaces --hosts")
         cfg["hosts"] = choices.dynamic
-    if choices.hosts is not None:
-        cfg["hosts"] = choices.hosts
+    elif choices.hosts or environment.hosts:
+        cfg["hosts"] = choices.hosts or environment.hosts
     files = (
         host_files(
-            recipe_path, cfg["hosts"], mode == "centralized", bool(choices.dynamic)
+            recipe_path,
+            cfg["hosts"],
+            mode == "centralized",
+            bool(choices.dynamic),
+            environment.host_dir,
         )
         if "hosts" in cfg
         else {}
@@ -272,6 +282,7 @@ def prepare(
                 raise ValueError(
                     f"expected nonempty deployment.{role}s list of mappings"
                 )
+    environment.relocate_weights(cfg)
     choices.apply(cfg, UniqueSafeLoader)
     if mode not in ("lwd", "centralized"):
         raise ValueError(f"unsupported deployment mode: {mode}")
@@ -346,10 +357,19 @@ def _resolve_bundle(
     recipe: Path,
     profile: str | None,
     choices: Choices = DEFAULT_CHOICES,
+    environment: Environment = DEFAULT_ENVIRONMENT,
     **versions: Any,
 ) -> tuple[dict, dict]:
-    cfg = prepare(recipe, profile, choices)
-    manifest = manifest_for(cfg, recipe, profile, **versions)
+    cfg = prepare(recipe, profile, choices, environment)
+    manifest = manifest_for(cfg, recipe, profile, remote=environment.remote, **versions)
+    manifest["intent"] = {
+        "recipe": recipe.stem.removesuffix("-central"),
+        "mode": cfg.get("mode", "lwd"),
+        **({"profile": profile} if profile else {}),
+        **{k: v for k, v in asdict(choices).items() if v not in (None, ())},
+    }
+    if environment.path:
+        manifest["environment"] = str(environment.path)
     if "hosts" in cfg:
         manifest.update(hosts=cfg["hosts"], mode=cfg.get("mode", "lwd"))
         if "cloud" in cfg["instances"]:
@@ -396,6 +416,7 @@ def _render(cfg: dict[str, Any], out: Path, manifest: dict[str, Any]) -> list[Pa
             newline="\n",
         )
     generated = []
+    resolved = {}
     for name, spec in instances.items():
         role = spec["role"]
         merged = deep_merge(
@@ -465,6 +486,15 @@ def _render(cfg: dict[str, Any], out: Path, manifest: dict[str, Any]) -> list[Pa
             if "instance_id" in spec:
                 lwd_config["instance_id"] = spec["instance_id"]
             extra = deep_merge(extra, {"lwd_config": lwd_config})
+        resolved[name] = {
+            "role": role,
+            "model": model,
+            "defaults": defaults,
+            "env": env,
+            "prepend": prepend,
+            "sysctl_opt_in": merged.get("sysctl", {}),
+            "args": {**args, **({"additional-config": extra} if extra else {})},
+        }
         if extra:
             encoded = json.dumps(extra, separators=(",", ":")).replace('"', '\\"')
             lines.append(f'  --additional-config "{encoded}"')
@@ -474,6 +504,9 @@ def _render(cfg: dict[str, Any], out: Path, manifest: dict[str, Any]) -> list[Pa
         target.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
         target.chmod(0o755)
         generated.append(target)
+    (out / "resolved.yaml").write_text(
+        yaml.safe_dump(resolved, sort_keys=True), encoding="utf-8", newline="\n"
+    )
     (out / "manifest.yaml").write_text(
         yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8", newline="\n"
     )
@@ -493,7 +526,14 @@ def main() -> int:
         )
         x.add_argument("--profile")
         x.add_argument(
-            "--target", choices=TARGETS, help="default Git refs for both repos"
+            "--env",
+            type=Path,
+            help="environment YAML (default: $LWDCTL_ENV or ~/.config/lwdctl/environment.yaml)",
+        )
+        x.add_argument(
+            "--target",
+            choices=TARGETS,
+            help="local reads working trees; main/v032 read remote-tracking refs",
         )
         x.add_argument("--vllm-ref", help="vllm branch, tag or commit")
         x.add_argument("--ascend-ref", help="vllm-ascend branch, tag or commit")
@@ -504,6 +544,7 @@ def main() -> int:
         add_options(x)
     args = p.parse_args()
     try:
+        environment = Environment.read(args.env, UniqueSafeLoader)
         recipe = recipe_file(args.recipe, args.mode)
         choices = Choices(
             args.mode,
@@ -512,6 +553,8 @@ def main() -> int:
             args.cloud_dp,
             args.early_recv,
             tuple(args.overrides),
+            max_model_len=args.max_model_len,
+            apc=args.apc,
             scene=args.scene,
             data_plane=args.data_plane,
             dynamic=args.dynamic,
@@ -519,6 +562,8 @@ def main() -> int:
             cloud_cidrs=tuple(args.cloud_cidr or ()),
         )
         target = args.target
+        if args.vllm_ref is None and args.ascend_ref is None:
+            target = target or environment.target
         if (
             (recipe != Path(args.recipe) or args.dynamic)
             and args.vllm_ref is None
@@ -529,11 +574,12 @@ def main() -> int:
             recipe,
             args.profile,
             choices,
+            environment=environment,
             target=target,
             vllm_ref=args.vllm_ref,
             ascend_ref=args.ascend_ref,
-            vllm_repo=args.vllm_repo,
-            ascend_repo=args.ascend_repo,
+            vllm_repo=args.vllm_repo or environment.repos.get("vllm"),
+            ascend_repo=args.ascend_repo or environment.repos.get("vllm-ascend"),
         )
         if not manifest["sources"] and cfg.get("layout"):
             print(

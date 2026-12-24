@@ -1,0 +1,65 @@
+"""Environment facts are independent of recipe and experiment policy."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+
+import yaml
+
+from lwdctl.versions import TARGETS
+
+
+@dataclass(frozen=True)
+class Environment:
+    path: Path | None = None
+    hosts: str | None = None
+    host_dir: Path | None = None
+    weights_root: str | None = None
+    repos: dict[str, Path] = field(default_factory=dict)
+    target: str | None = None
+    remote: str = "origin"
+
+    @classmethod
+    def read(cls, path: Path | None, loader: type) -> Environment:
+        if path is None and os.getenv("LWDCTL_ENV"):
+            path = Path(os.environ["LWDCTL_ENV"])
+        if path is None:
+            path = Path.home() / ".config/lwdctl/environment.yaml"
+            if not path.exists():
+                return cls()
+        path = path.expanduser().resolve()
+        data = yaml.load(path.read_text(encoding="utf-8"), Loader=loader)
+        keys = {"hosts", "host_dir", "weights_root", "repos", "target", "remote"}
+        if not isinstance(data, dict) or data.keys() - keys:
+            raise ValueError(f"{path}: expected environment keys {sorted(keys)}")
+        repos = data.pop("repos", {})
+        if not isinstance(repos, dict) or repos.keys() - {"vllm", "vllm-ascend"}:
+            raise ValueError("repos expects vllm and/or vllm-ascend paths")
+        if not all(
+            isinstance(v, str) and v.strip() for v in (*data.values(), *repos.values())
+        ):
+            raise ValueError(f"{path}: expected non-empty strings")
+        if data.setdefault("target", "local") not in TARGETS:
+            raise ValueError(f"unknown environment target: {data['target']}")
+        if (
+            "weights_root" in data
+            and not PurePosixPath(data["weights_root"]).is_absolute()
+        ):
+            raise ValueError("weights_root must be an absolute container path")
+
+        def local(value: str) -> Path:
+            return (path.parent / Path(value).expanduser()).resolve()
+
+        if "host_dir" in data:
+            data["host_dir"] = local(data["host_dir"])
+        return cls(path=path, repos={k: local(v) for k, v in repos.items()}, **data)
+
+    def relocate_weights(self, cfg: dict) -> None:
+        if self.weights_root:
+            for spec in (cfg.get("common", {}), *cfg["instances"].values()):
+                if model := spec.get("model"):
+                    spec["model"] = str(
+                        PurePosixPath(self.weights_root) / PurePosixPath(model).name
+                    )

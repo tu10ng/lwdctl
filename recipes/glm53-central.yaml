@@ -4,13 +4,6 @@ mode: centralized
 common:
   env:
     GLOO_SOCKET_IFNAME: '@NIC_NAME'
-  args:
-    data-parallel-size: 1
-    enable-prefix-caching: false
-    safetensors-load-strategy: prefetch
-    enable-auto-tool-choice: null
-    tool-call-parser: null
-    reasoning-parser: null
 instances:
   cloud:
     defaults: {API_PORT: 9725}

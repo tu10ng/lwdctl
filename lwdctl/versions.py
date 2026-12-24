@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import os
 import subprocess
 from pathlib import Path
 from typing import Any
 
-TARGETS = {"main": "origin/main", "v032": "origin/releases/v0.32.0"}
+TARGETS = {"main": "main", "v032": "releases/v0.32.0", "local": "HEAD"}
 TOPOLOGY = "vllm/config/lwd/topology.py"
 PCP = "prefill_context_parallel_size"
 
@@ -27,8 +28,7 @@ def _git(repo: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
-def _schema(repo: Path, commit: str) -> dict[str, bool]:
-    source = _git(repo, "cat-file", "blob", f"{commit}:{TOPOLOGY}")
+def _schema(source: str, commit: str) -> dict[str, bool]:
     try:
         tree = ast.parse(source)
     except SyntaxError as exc:
@@ -127,6 +127,7 @@ def manifest_for(
     profile: str | None,
     *,
     target: str | None = None,
+    remote: str = "origin",
     vllm_ref: str | None = None,
     ascend_ref: str | None = None,
     vllm_repo: Path | None = None,
@@ -135,7 +136,9 @@ def manifest_for(
     sources = {}
     capabilities = {}
     if target or vllm_ref is not None or ascend_ref is not None:
-        default = TARGETS.get(target) if target else None
+        default = None
+        if target:
+            default = "HEAD" if target == "local" else f"{remote}/{TARGETS[target]}"
         refs = {
             "vllm": (vllm_repo, default if vllm_ref is None else vllm_ref),
             "vllm-ascend": (ascend_repo, default if ascend_ref is None else ascend_ref),
@@ -145,13 +148,30 @@ def manifest_for(
                 raise ValueError(
                     "provide both --vllm-ref and --ascend-ref or a --target"
                 )
-            repo = path or Path.cwd().parent / name
+            local = (
+                target == "local"
+                and (vllm_ref if name == "vllm" else ascend_ref) is None
+            )
+            repo = (path or Path(__file__).resolve().parents[2] / name).resolve()
+            if _git(repo, "rev-parse", "--show-prefix"):
+                raise ValueError(f"{repo}: expected a Git repository root")
             commit = _git(
                 repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"
             )
             sources[name] = {"ref": ref, "commit": commit}
+            if local:
+                sources[name].update(
+                    worktree=str(repo),
+                    dirty=bool(_git(repo, "status", "--porcelain")),
+                )
             if name == "vllm" and cfg.get("layout"):
-                capabilities = _schema(repo, commit)
+                if local:
+                    raw = (repo / TOPOLOGY).read_bytes()
+                    sources[name]["topology_sha256"] = hashlib.sha256(raw).hexdigest()
+                    source = raw.decode("utf-8")
+                else:
+                    source = _git(repo, "cat-file", "blob", f"{commit}:{TOPOLOGY}")
+                capabilities = _schema(source, str(repo) if local else commit)
     if cfg.get("layout"):
         _check_pcp(cfg["layout"], capabilities.get("topology_pcp"))
     return {
