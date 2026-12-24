@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -14,7 +13,6 @@ from lwdctl.versions import TARGETS
 @dataclass(frozen=True)
 class Environment:
     path: Path | None = None
-    hosts: str | None = None
     host_dir: Path | None = None
     weights_root: str | None = None
     repos: dict[str, Path] = field(default_factory=dict)
@@ -23,15 +21,17 @@ class Environment:
 
     @classmethod
     def read(cls, path: Path | None, loader: type) -> Environment:
-        if path is None and os.getenv("LWDCTL_ENV"):
-            path = Path(os.environ["LWDCTL_ENV"])
         if path is None:
-            path = Path.home() / ".config/lwdctl/environment.yaml"
+            path = Path(__file__).resolve().parents[1] / "env.yaml"
             if not path.exists():
                 return cls()
         path = path.expanduser().resolve()
         data = yaml.load(path.read_text(encoding="utf-8"), Loader=loader)
-        keys = {"hosts", "host_dir", "weights_root", "repos", "target", "remote"}
+        keys = {"host_dir", "weights_root", "repos", "target", "remote"}
+        if isinstance(data, dict) and "hosts" in data:
+            raise ValueError(
+                f"{path}: remove hosts; select machines with --hosts or --dynamic"
+            )
         if not isinstance(data, dict) or data.keys() - keys:
             raise ValueError(f"{path}: expected environment keys {sorted(keys)}")
         repos = data.pop("repos", {})

@@ -1,5 +1,4 @@
 extends: models/glm53.yaml
-hosts: 18-232
 mode: centralized
 common:
   env:

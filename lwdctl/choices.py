@@ -19,7 +19,7 @@ def add_options(parser: ArgumentParser) -> None:
         "--centralized", dest="mode", action="store_const", const="centralized"
     )
     mode.add_argument("--lwd", dest="mode", action="store_const", const="lwd")
-    placement = parser.add_mutually_exclusive_group()
+    placement = parser.add_mutually_exclusive_group(required=True)
     placement.add_argument(
         "--dynamic",
         metavar="ROLE-ID",
@@ -31,7 +31,9 @@ def add_options(parser: ArgumentParser) -> None:
         action="append",
         help="dynamic edge: allowed cloud candidates (repeatable)",
     )
-    placement.add_argument("--hosts", help="edge IDs-cloud IDs, e.g. 194,18-189,232")
+    placement.add_argument(
+        "--hosts", help="edge IDs-cloud IDs (194-189); centralized: cloud ID only (189)"
+    )
     parser.add_argument("--data-plane", choices=("host", "device"))
     parser.add_argument("--scene", choices=("lwd_cluster", "edge_share"))
     parser.add_argument("--max-model-len", type=int)
@@ -74,11 +76,17 @@ def host_files(
         ):
             raise ValueError("expected one dynamic host, e.g. edge-194 or cloud-189")
         groups = [hosts.split("-")]
+    elif central:
+        if not isinstance(hosts, str) or not re.fullmatch(r"[0-9]+", hosts):
+            raise ValueError("centralized expects only a cloud ID, e.g. --hosts 189")
+        groups = [("cloud", hosts)]
     else:
         if not isinstance(hosts, str) or not re.fullmatch(
             r"[0-9]+(?:,[0-9]+)*-[0-9]+(?:,[0-9]+)*", hosts
         ):
-            raise ValueError("expected edge IDs-cloud IDs, e.g. 194,18-189,232")
+            raise ValueError(
+                "expected edge IDs-cloud IDs (194-189); centralized: cloud ID only (189)"
+            )
         groups = zip(("edge", "cloud"), hosts.split("-"))
     root = host_dir or next(
         (p / "hosts" for p in recipe.resolve().parents if (p / "hosts").is_dir()),
@@ -87,8 +95,6 @@ def host_files(
     result = {}
     for role, group in groups:
         ids = group.split(",")
-        if central and len(ids) != 1:
-            raise ValueError("centralized expects a single host pair")
         if len(set(ids)) != len(ids):
             raise ValueError(f"duplicate {role} host")
         result[role] = [root / f"{role}-{i}.yaml" for i in ids]
@@ -193,7 +199,7 @@ class Choices:
                     node["tensor-parallel-size" if central else "tp"] = self.cloud_tp
         for expression in self.overrides:
             _override(cfg, expression, loader)
-        if central and cfg.get("hosts"):
+        if central:
             cloud = cfg["instances"]["cloud"]
             args = cloud.setdefault("args", {})
             for key in ("tensor-parallel-size", "data-parallel-size"):

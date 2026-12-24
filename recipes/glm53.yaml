@@ -1,5 +1,4 @@
 extends: [lwd.yaml, models/glm53.yaml]
-hosts: 18-232
 common:
   defaults: {VLLM_LOGGING_LEVEL: INFO, VLLM_LWD_LOG_LEVEL: INFO}
   env:

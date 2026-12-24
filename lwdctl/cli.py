@@ -7,7 +7,6 @@ import json
 import shlex
 import sys
 from copy import deepcopy
-from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -131,42 +130,29 @@ def _expand_hosts(cfg: dict, files: dict, common: dict) -> None:
     network = cfg.pop("launch_network", None)
     device = plan.get("data_plane_comm") == "device"
     instances = {}
-    for role in files or ("edge", "cloud"):
+    for role, paths in files.items():
         template = templates[role]
         nodes = plan.get(role + "s")
-        if (
-            not isinstance(nodes, list)
-            or not nodes
-            or (files and len(nodes) != len(files[role]))
-        ):
+        if not isinstance(nodes, list) or not nodes or len(nodes) != len(paths):
             raise ValueError(f"deployment.{role}s must match the selected hosts")
         for index, node in enumerate(nodes):
             if not isinstance(node, dict):
                 raise TypeError(f"expected a mapping for {role} {index}")
             spec = {"role": role}
-            if files:
-                machine = load(files[role][index])
-                base = machine["instances"][role]
-                node.setdefault("host", base["env"]["VLLM_HOST_IP"])
-                network_settings = dict(
-                    machine.get("launch_networks", {}).get(network, {})
-                )
-                network_ucx = network_settings.pop("ucx", {})
-                if not device:
-                    base = deep_merge(
-                        base, deep_merge(machine.get("ucx", {}), network_ucx)
-                    )
-                base = deep_merge(base, machine.get("lwd", {}))
-                base = deep_merge(base, network_settings)
-                spec = deep_merge(spec, deep_merge(machine.get("common", {}), common))
-                spec = deep_merge(spec, base)
-                path = (
-                    machine.get("model_paths", {})
-                    .get(common.get("model"), {})
-                    .get(role)
-                )
-                if path:
-                    spec["model"] = path
+            machine = load(paths[index])
+            base = machine["instances"][role]
+            node.setdefault("host", base["env"]["VLLM_HOST_IP"])
+            network_settings = dict(machine.get("launch_networks", {}).get(network, {}))
+            network_ucx = network_settings.pop("ucx", {})
+            if not device:
+                base = deep_merge(base, deep_merge(machine.get("ucx", {}), network_ucx))
+            base = deep_merge(base, machine.get("lwd", {}))
+            base = deep_merge(base, network_settings)
+            spec = deep_merge(spec, deep_merge(machine.get("common", {}), common))
+            spec = deep_merge(spec, base)
+            path = machine.get("model_paths", {}).get(common.get("model"), {}).get(role)
+            if path:
+                spec["model"] = path
             spec = deep_merge(spec, template)
             override = node.pop("launch", {})
             if (
@@ -177,7 +163,7 @@ def _expand_hosts(cfg: dict, files: dict, common: dict) -> None:
                 raise ValueError(f"invalid launch template for {role} {index}")
             spec = deepcopy(deep_merge(spec, override))
             remove_nulls(spec, override)
-            if files and not device:
+            if not device:
                 master = spec["env"]["VLLM_HOST_IP"]
                 if (
                     role == "cloud"
@@ -189,7 +175,7 @@ def _expand_hosts(cfg: dict, files: dict, common: dict) -> None:
                 spec.setdefault("args", {}).setdefault("master-addr", master)
                 if "MASTER_ADDR" in spec["env"]:
                     spec["env"]["MASTER_ADDR"] = spec["args"]["master-addr"]
-            if files and role == "cloud":
+            if role == "cloud":
                 cloud_parallel(spec, node, cfg)
             name = role if len(nodes) == 1 else f"{role}_{index}"
             instances[name] = spec
@@ -210,24 +196,22 @@ def prepare(
         )
     if "layout" in cfg:
         raise ValueError("layout is generated; use deployment and hosts instead")
-    if choices.dynamic:
-        if mode != "lwd" or choices.hosts is not None:
-            raise ValueError("--dynamic requires LWD and replaces --hosts")
-        cfg["hosts"] = choices.dynamic
-    elif choices.hosts or environment.hosts:
-        cfg["hosts"] = choices.hosts or environment.hosts
-    files = (
-        host_files(
-            recipe_path,
-            cfg["hosts"],
-            mode == "centralized",
-            bool(choices.dynamic),
-            environment.host_dir,
-        )
-        if "hosts" in cfg
-        else {}
+    if "hosts" in cfg:
+        raise ValueError("remove hosts from the recipe; use --hosts or --dynamic")
+    if choices.dynamic and (mode != "lwd" or choices.hosts is not None):
+        raise ValueError("--dynamic requires LWD and replaces --hosts")
+    hosts = choices.dynamic or choices.hosts
+    if not hosts:
+        raise ValueError("select machines explicitly with --hosts or --dynamic")
+    cfg["hosts"] = hosts
+    files = host_files(
+        recipe_path,
+        hosts,
+        mode == "centralized",
+        bool(choices.dynamic),
+        environment.host_dir,
     )
-    if files and mode == "centralized":
+    if mode == "centralized":
         machine = load(files["cloud"][0])
         cloud = machine["instances"]["cloud"]
         cloud.setdefault("defaults", {})["CLOUD_DEVICES"] = cloud["env"][
@@ -270,9 +254,9 @@ def prepare(
         plan = cfg.setdefault("deployment", {})
         for role in ("edge", "cloud"):
             cfg.setdefault("instances", {}).setdefault(role, {})
-            if files and role not in files:
+            if role not in files:
                 continue
-            count = len(files[role]) if files else 1
+            count = len(files[role])
             nodes = plan.setdefault(role + "s", [{} for _ in range(count)])
             if (
                 not isinstance(nodes, list)
@@ -362,37 +346,30 @@ def _resolve_bundle(
 ) -> tuple[dict, dict]:
     cfg = prepare(recipe, profile, choices, environment)
     manifest = manifest_for(cfg, recipe, profile, remote=environment.remote, **versions)
-    manifest["intent"] = {
-        "recipe": recipe.stem.removesuffix("-central"),
-        "mode": cfg.get("mode", "lwd"),
-        **({"profile": profile} if profile else {}),
-        **{k: v for k, v in asdict(choices).items() if v not in (None, ())},
-    }
     if environment.path:
         manifest["environment"] = str(environment.path)
-    if "hosts" in cfg:
-        manifest.update(hosts=cfg["hosts"], mode=cfg.get("mode", "lwd"))
-        if "cloud" in cfg["instances"]:
-            args = cfg["instances"]["cloud"]["args"]
-            manifest.update(
-                cloud_tp=args["tensor-parallel-size"],
-                cloud_dp=args["data-parallel-size"],
-            )
-        if "layout" in cfg:
-            manifest["data_plane_comm"] = cfg["layout"]["deployment"]["data_plane_comm"]
-        if choices.dynamic:
-            manifest["member"] = cfg["layout"]["name"]
-        if len(cfg["instances"]) > 2:
-            manifest["instances"] = {
-                name: {
-                    "role": spec["role"],
-                    "id": spec["instance_id"],
-                    "host": spec["env"]["VLLM_HOST_IP"],
-                    "tp": spec["args"]["tensor-parallel-size"],
-                    "dp": spec["args"]["data-parallel-size"],
-                }
-                for name, spec in cfg["instances"].items()
+    manifest.update(hosts=cfg["hosts"], mode=cfg.get("mode", "lwd"))
+    if "cloud" in cfg["instances"]:
+        args = cfg["instances"]["cloud"]["args"]
+        manifest.update(
+            cloud_tp=args["tensor-parallel-size"],
+            cloud_dp=args["data-parallel-size"],
+        )
+    if "layout" in cfg:
+        manifest["data_plane_comm"] = cfg["layout"]["deployment"]["data_plane_comm"]
+    if choices.dynamic:
+        manifest["member"] = cfg["layout"]["name"]
+    if len(cfg["instances"]) > 2:
+        manifest["instances"] = {
+            name: {
+                "role": spec["role"],
+                "id": spec["instance_id"],
+                "host": spec["env"]["VLLM_HOST_IP"],
+                "tp": spec["args"]["tensor-parallel-size"],
+                "dp": spec["args"]["data-parallel-size"],
             }
+            for name, spec in cfg["instances"].items()
+        }
     if cfg.get("layout"):
         cfg["layout"] = adapt_layout(cfg["layout"], manifest["capabilities"])
     return cfg, manifest
@@ -528,7 +505,7 @@ def main() -> int:
         x.add_argument(
             "--env",
             type=Path,
-            help="environment YAML (default: $LWDCTL_ENV or ~/.config/lwdctl/environment.yaml)",
+            help="environment YAML (default: env.yaml in the lwdctl checkout)",
         )
         x.add_argument(
             "--target",
@@ -537,9 +514,13 @@ def main() -> int:
         )
         x.add_argument("--vllm-ref", help="vllm branch, tag or commit")
         x.add_argument("--ascend-ref", help="vllm-ascend branch, tag or commit")
-        x.add_argument("--vllm-repo", type=Path, help="local repo (default: ../vllm)")
         x.add_argument(
-            "--ascend-repo", type=Path, help="local repo (default: ../vllm-ascend)"
+            "--vllm-repo", type=Path, help="local repo (default: sibling vllm checkout)"
+        )
+        x.add_argument(
+            "--ascend-repo",
+            type=Path,
+            help="local repo (default: sibling vllm-ascend checkout)",
         )
         add_options(x)
     args = p.parse_args()
@@ -563,13 +544,7 @@ def main() -> int:
         )
         target = args.target
         if args.vllm_ref is None and args.ascend_ref is None:
-            target = target or environment.target
-        if (
-            (recipe != Path(args.recipe) or args.dynamic)
-            and args.vllm_ref is None
-            and args.ascend_ref is None
-        ):
-            target = target or "main"
+            target = target or environment.target or "local"
         cfg, manifest = _resolve_bundle(
             recipe,
             args.profile,
@@ -581,12 +556,6 @@ def main() -> int:
             vllm_repo=args.vllm_repo or environment.repos.get("vllm"),
             ascend_repo=args.ascend_repo or environment.repos.get("vllm-ascend"),
         )
-        if not manifest["sources"] and cfg.get("layout"):
-            print(
-                "lwdctl: unlocked layout; use --target main or --target v032 "
-                "to adapt legacy fields to the target schema",
-                file=sys.stderr,
-            )
         if args.cmd == "validate":
             result = {"valid": True, "instances": list(cfg["instances"])}
             if manifest["sources"]:
@@ -599,12 +568,7 @@ def main() -> int:
         else:
             out = Path(args.output or "dist")
             if args.output is None and (recipe != Path(args.recipe) or args.dynamic):
-                out = (
-                    out
-                    / recipe.stem
-                    / manifest.get("hosts", "custom")
-                    / manifest["target"]
-                )
+                out = out / recipe.stem / manifest["hosts"] / manifest["target"]
             if (
                 args.output is None
                 and cfg.get("layout", {}).get("deployment", {}).get("scene")

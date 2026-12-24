@@ -1,5 +1,4 @@
 extends: models/dsv4.yaml
-hosts: 194-189
 mode: centralized
 common:
   env:
