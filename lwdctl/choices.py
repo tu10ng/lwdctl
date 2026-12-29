@@ -34,6 +34,11 @@ def add_options(parser: ArgumentParser) -> None:
     placement.add_argument(
         "--hosts", help="edge IDs-cloud IDs (194-189); centralized: cloud ID only (189)"
     )
+    parser.add_argument(
+        "--link",
+        choices=("instance", "request", "static"),
+        help="UCX: scan, gateway on-demand, or legacy static",
+    )
     parser.add_argument("--data-plane", choices=("host", "device"))
     parser.add_argument("--scene", choices=("lwd_cluster", "edge_share"))
     parser.add_argument("--max-model-len", type=int)
@@ -152,6 +157,7 @@ class Choices:
     data_plane: str | None = None
     max_model_len: int | None = None
     apc: bool | None = None
+    link: str | None = None
 
     def apply(self, cfg: dict, loader: type) -> None:
         if self.max_model_len is not None:

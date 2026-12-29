@@ -51,6 +51,8 @@ def _schema(source: str, commit: str) -> dict[str, bool]:
             raise ValueError(f"unknown {name} schema at {commit}:{TOPOLOGY}")
     return {
         "dynamic_membership": "dynamic_membership" in fields["LwdDeployment"],
+        "on_demand": "membership_mode" in fields.get("LwdTopology", set()),
+        "early_recv": "enable_early_recv" in fields.get("LwdFeatures", set()),
         "frontend_attach": "api" in fields["LwdInstance"]
         and "attach" in fields.get("LwdApi", set()),
         "topology_pcp": PCP in fields["LwdInstance"],
@@ -76,7 +78,15 @@ def adapt_layout(layout: dict, capabilities: dict) -> dict:
     else:
         deployment.pop("mode", None)
     result["deployment"] = deployment
-    features = layout.get("feature_ctrl", {})
+    if "gateway" in layout and not capabilities["on_demand"]:
+        raise ValueError("selected vllm revision does not support request-level links")
+    features = result["feature_ctrl"] = dict(layout.get("feature_ctrl", {}))
+    if capabilities["early_recv"]:
+        features.setdefault("enable_early_recv", True)
+    elif "enable_early_recv" in features:
+        raise ValueError("selected vllm revision no longer supports enable_early_recv")
+    if features.get("scramble") == {"enable": False} and capabilities["on_demand"]:
+        features.pop("scramble")
     scramble = features.get("scramble", {})
     if not capabilities["scramble_device_id"] and "device_id" in scramble:
         if scramble["device_id"] is not None:
@@ -164,7 +174,7 @@ def manifest_for(
                     worktree=str(repo),
                     dirty=bool(_git(repo, "status", "--porcelain")),
                 )
-            if name == "vllm" and cfg.get("layout"):
+            if name == "vllm" and (cfg.get("layout") or cfg.get("layouts")):
                 if local:
                     raw = (repo / TOPOLOGY).read_bytes()
                     sources[name]["topology_sha256"] = hashlib.sha256(raw).hexdigest()

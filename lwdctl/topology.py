@@ -124,7 +124,55 @@ def _listeners(
     return bases
 
 
-def _dynamic(cfg: dict, common: dict, layout: dict) -> None:
+def compile_members(cfg: dict, common: dict, link: str, gateway_urls: dict) -> None:
+    plan = cfg["deployment"]
+    if plan.get("scene", "lwd_cluster") != "lwd_cluster":
+        raise ValueError("--link instance/request requires lwd_cluster")
+    if {"discovery", "name"}.intersection(plan):
+        raise ValueError("--link derives discovery and member names from --hosts")
+    port_keys = {"ctrl_port", "data_port", "coord_port"}
+    if link == "request" and port_keys.intersection(plan):
+        raise ValueError("request mode derives DP ports at runtime")
+    settings = {
+        k: v for k, v in plan.items() if k not in {"edges", "clouds"} | port_keys
+    }
+    clouds = plan["clouds"]
+    layouts = cfg["layouts"] = {}
+    offsets = {"edge": 0, "cloud": 0}
+    for name, spec in cfg["instances"].items():
+        role = spec["role"]
+        group = role + "s"
+        index = offsets[role]
+        offsets[role] += 1
+        node = plan[group][index]
+        local = {**settings, group: [node], "name": spec.pop("member_name")}
+        management = spec.pop("management_ip")
+        if link == "instance":
+            if role == "edge":
+                local["discovery"] = {
+                    "cloud_cidrs": [str(ip_network(c["host"])) for c in clouds],
+                    "coord_ports": [plan.get("coord_port", 18000)],
+                }
+            else:
+                local.update({k: plan[k] for k in port_keys if k in plan})
+        member = {"deployment": local, "instances": {role: spec}}
+        compile_topology(member, common, dynamic=True, request=link == "request")
+        layout = layouts[name] = member["layout"]
+        if link == "request":
+            layout["gateway"] = {"enabled": True}
+            if role == "edge":
+                model = spec["args"].get("served-model-name")
+                if model not in gateway_urls:
+                    raise ValueError(
+                        f"configure gateway_urls[{model!r}] in env.yaml for --link request"
+                    )
+                layout["gateway"]["url"] = gateway_urls[model]
+            else:
+                layout["coordination"]["listen_host"] = management
+        check_launch(layout, member["instances"], common, count=node.get("dp", 1))
+
+
+def _dynamic(cfg: dict, common: dict, layout: dict, request: bool) -> None:
     plan = cfg["deployment"]
     (spec,) = cfg["instances"].values()
     role = spec["role"]
@@ -142,6 +190,10 @@ def _dynamic(cfg: dict, common: dict, layout: dict) -> None:
     layout["deployment"]["dynamic_membership"] = True
     layout["name"] = plan["name"]
     layout["coordination"] = {"enabled": True}
+    if edge:
+        layout["coordination"]["placement_only"] = True
+    if request:
+        return
     if edge:
         discovery = plan.get("discovery", {})
         _keys(discovery, {"cloud_cidrs", "coord_ports"}, "discovery")
@@ -165,9 +217,9 @@ def _dynamic(cfg: dict, common: dict, layout: dict) -> None:
         ):
             raise ValueError("expected 1-16 distinct discovery ports in 1..65535")
         layout["discovery"] = {"cloud_cidrs": cidrs, "coord_ports": ports}
-        layout["coordination"]["placement_only"] = True
         bases = {}
     else:
+        layout["coordination"]["listen_host"] = addr
         bases = _listeners(plan, count, coordinated=True, dynamic=True)
     layout["dp"] = _endpoints(addr, count, bases)
 
@@ -183,7 +235,9 @@ def _endpoints(addr: str, count: int, bases: dict) -> list[dict]:
     ]
 
 
-def compile_topology(cfg: dict, common: dict, *, dynamic: bool = False) -> None:
+def compile_topology(
+    cfg: dict, common: dict, *, dynamic: bool = False, request: bool = False
+) -> None:
     plan = cfg["deployment"]
     keys = {
         "scene",
@@ -234,7 +288,7 @@ def compile_topology(cfg: dict, common: dict, *, dynamic: bool = False) -> None:
             layout[key] = plan[key]
     cfg["layout"] = layout
     if dynamic:
-        _dynamic(cfg, common, layout)
+        _dynamic(cfg, common, layout, request)
         return
     edges, clouds = len(plan["edges"]), len(plan["clouds"])
     multi = edges > 1 or clouds > 1
@@ -324,8 +378,10 @@ def _device_world(cfg: dict) -> None:
     layout["deployment"]["hccl_world_size"] = cursor
 
 
-def check_launch(layout: dict, instances: dict, common: dict) -> None:
-    cloud = layout["dp"] if "dp" in layout else layout["clouds"][0]["dp"]
+def check_launch(
+    layout: dict, instances: dict, common: dict, *, count: int | None = None
+) -> None:
+    cloud = layout["clouds"][0]["dp"] if "clouds" in layout else layout.get("dp", [])
     ports = {
         row[key]
         for row in cloud
@@ -339,7 +395,7 @@ def check_launch(layout: dict, instances: dict, common: dict) -> None:
             for src in (common, spec)
             for k, v in src.get("args", {}).items()
         }
-        expected = 1 if role == "edge" else len(cloud)
+        expected = 1 if role == "edge" else (count or len(cloud))
         launch = args.get("data-parallel-size", args.get("dp", 1))
         if _positive(launch, "data-parallel-size") != expected:
             raise ValueError(f"{role} requires data-parallel-size={expected}")

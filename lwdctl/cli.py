@@ -14,7 +14,7 @@ import yaml
 
 from lwdctl.choices import Choices, add_options, cloud_parallel, host_files, recipe_file
 from lwdctl.environment import Environment
-from lwdctl.topology import check_launch, compile_topology
+from lwdctl.topology import check_launch, compile_members, compile_topology
 from lwdctl.versions import TARGETS, adapt_layout, manifest_for
 
 DEFAULT_CHOICES = Choices()
@@ -144,6 +144,15 @@ def _expand_hosts(cfg: dict, files: dict, common: dict) -> None:
             node.setdefault("host", base["env"]["VLLM_HOST_IP"])
             network_settings = dict(machine.get("launch_networks", {}).get(network, {}))
             network_ucx = network_settings.pop("ucx", {})
+            if cfg.get("link"):
+                management = network_settings.get("env", {}).get(
+                    "VLLM_HOST_IP", node["host"]
+                )
+                spec.update(member_name=paths[index].stem, management_ip=management)
+                network_settings = {
+                    "env": {"HCCL_IF_IP": management, "MASTER_ADDR": management}
+                }
+                network_ucx = machine.get("dynamic_ucx", network_ucx)
             if not device:
                 base = deep_merge(base, deep_merge(machine.get("ucx", {}), network_ucx))
             base = deep_merge(base, machine.get("lwd", {}))
@@ -164,17 +173,27 @@ def _expand_hosts(cfg: dict, files: dict, common: dict) -> None:
             spec = deepcopy(deep_merge(spec, override))
             remove_nulls(spec, override)
             if not device:
-                master = spec["env"]["VLLM_HOST_IP"]
+                master = spec.get("management_ip", spec["env"]["VLLM_HOST_IP"])
                 if (
                     role == "cloud"
                     and "edge" in instances
                     and len(plan["edges"]) == len(nodes) == 1
                 ):
                     # Preserve the original pair rendezvous on the edge.
-                    master = instances["edge"]["env"]["VLLM_HOST_IP"]
+                    edge = instances["edge"]
+                    master = edge.get("management_ip", edge["env"]["VLLM_HOST_IP"])
                 spec.setdefault("args", {}).setdefault("master-addr", master)
                 if "MASTER_ADDR" in spec["env"]:
                     spec["env"]["MASTER_ADDR"] = spec["args"]["master-addr"]
+            if cfg.get("link"):
+                # Keep rendezvous on management, runtime-derived DP endpoints on UCX.
+                if spec["env"]["VLLM_HOST_IP"] != node["host"]:
+                    raise ValueError("dynamic VLLM_HOST_IP must match transport host")
+                if role == "edge":
+                    spec.setdefault("defaults", {}).setdefault(
+                        "EDGE_DEVICE", spec["env"]["ASCEND_RT_VISIBLE_DEVICES"]
+                    )
+                    spec["env"]["ASCEND_RT_VISIBLE_DEVICES"] = "${EDGE_DEVICE}"
             if role == "cloud":
                 cloud_parallel(spec, node, cfg)
             name = role if len(nodes) == 1 else f"{role}_{index}"
@@ -194,8 +213,10 @@ def prepare(
         raise ValueError(
             "mode conflicts with explicit recipe path; use a model name to switch modes"
         )
-    if "layout" in cfg:
-        raise ValueError("layout is generated; use deployment and hosts instead")
+    if {"layout", "layouts", "link"}.intersection(cfg):
+        raise ValueError(
+            "layouts are generated; use deployment, --hosts and --link instead"
+        )
     if "hosts" in cfg:
         raise ValueError("remove hosts from the recipe; use --hosts or --dynamic")
     if choices.dynamic and (mode != "lwd" or choices.hosts is not None):
@@ -270,15 +291,27 @@ def prepare(
     choices.apply(cfg, UniqueSafeLoader)
     if mode not in ("lwd", "centralized"):
         raise ValueError(f"unsupported deployment mode: {mode}")
-    if mode == "lwd" and cfg["deployment"].get("data_plane_comm") == "device":
+    device = cfg.get("deployment", {}).get("data_plane_comm") == "device"
+    if choices.link and (mode != "lwd" or choices.dynamic or device):
+        raise ValueError("--link requires UCX and --hosts")
+    if device:
         cfg.pop("ucx", None)
+    elif mode == "lwd" and not choices.dynamic:
+        if not choices.link and cfg["deployment"].get("scene") != "edge_share":
+            raise ValueError(
+                "select --link instance or --link request (legacy: --link static)"
+            )
+        if choices.link in ("instance", "request"):
+            cfg["link"] = choices.link
     common = deep_merge(
         cfg.get("common", {}), cfg.get("ucx", {}) if mode == "lwd" else {}
     )
     if mode == "lwd":
         _expand_hosts(cfg, files, common)
-        compile_topology(cfg, common, dynamic=bool(choices.dynamic))
-        layout = cfg["layout"]
+        if cfg.get("link"):
+            compile_members(cfg, common, cfg["link"], environment.gateway_urls)
+        else:
+            compile_topology(cfg, common, dynamic=bool(choices.dynamic))
     instances = cfg.get("instances", {})
     if not instances:
         raise ValueError("recipe has no instances")
@@ -332,8 +365,8 @@ def prepare(
             raise ValueError("edge must not set speculative-config")
         if "lwd_config" in args.get("additional-config", {}):
             raise ValueError("lwd_config is managed by lwdctl")
-    if mode == "lwd":
-        check_launch(layout, instances, common)
+    if "layout" in cfg:
+        check_launch(cfg["layout"], instances, common)
     return cfg
 
 
@@ -359,11 +392,19 @@ def _resolve_bundle(
         manifest["data_plane_comm"] = cfg["layout"]["deployment"]["data_plane_comm"]
     if choices.dynamic:
         manifest["member"] = cfg["layout"]["name"]
+    if "layouts" in cfg:
+        manifest.update(link=cfg["link"], data_plane_comm="host")
+        cfg["layouts"] = {
+            name: adapt_layout(layout, manifest["capabilities"])
+            for name, layout in cfg["layouts"].items()
+        }
     if len(cfg["instances"]) > 2:
         manifest["instances"] = {
             name: {
                 "role": spec["role"],
-                "id": spec["instance_id"],
+                "id": cfg["layouts"][name]["name"]
+                if "layouts" in cfg
+                else spec["instance_id"],
                 "host": spec["env"]["VLLM_HOST_IP"],
                 "tp": spec["args"]["tensor-parallel-size"],
                 "dp": spec["args"]["data-parallel-size"],
@@ -386,7 +427,7 @@ def _render(cfg: dict[str, Any], out: Path, manifest: dict[str, Any]) -> list[Pa
     mode = cfg.get("mode", "lwd")
     instances = cfg["instances"]
     out.mkdir(parents=True, exist_ok=True)
-    if mode == "lwd":
+    if "layout" in cfg:
         (out / "topology.yaml").write_text(
             yaml.safe_dump(cfg["layout"], sort_keys=False),
             encoding="utf-8",
@@ -417,10 +458,18 @@ def _render(cfg: dict[str, Any], out: Path, manifest: dict[str, Any]) -> list[Pa
             "",
         ]
         if mode == "lwd":
+            filename = "topology.yaml"
+            if "layouts" in cfg:
+                filename = f"topology_{name}.yaml"
+                (out / filename).write_text(
+                    yaml.safe_dump(cfg["layouts"][name], sort_keys=False),
+                    encoding="utf-8",
+                    newline="\n",
+                )
             lines.extend(
                 [
                     'SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"',
-                    'TOPOLOGY="${SCRIPT_DIR}/topology.yaml"',
+                    f'TOPOLOGY="${{SCRIPT_DIR}}/{filename}"',
                 ]
             )
         if merged.get("sysctl"):
@@ -435,6 +484,13 @@ def _render(cfg: dict[str, Any], out: Path, manifest: dict[str, Any]) -> list[Pa
         for k, v in defaults.items():
             lines.append(f'export {k}="${{{k}:-{scalar(v)}}}"')
         for k, v in env.items():
+            raw = merged["env"][k]
+            if (
+                cfg.get("link")
+                and raw in ("@CLOUD_DEVICES", "@NIC_NAME")
+                and raw[1:] in defaults
+            ):
+                v = "${" + raw[1:] + "}"
             lines.append(shell_env(k, v))
         for k, v in prepend.items():
             lines.append(f'export {k}="{scalar(v)}${{{k}:+:${k}}}"')
@@ -448,6 +504,13 @@ def _render(cfg: dict[str, Any], out: Path, manifest: dict[str, Any]) -> list[Pa
             if key == "additional-config":
                 continue
             flag = "--" + key.replace("_", "-")
+            if (
+                cfg.get("link")
+                and key == "port"
+                and merged["args"].get(key) == "@API_PORT"
+            ):
+                lines.append(f'  {flag} "$API_PORT" \\')
+                continue
             if val is True:
                 lines.append(f"  {flag} \\")
             elif val is False:
@@ -539,6 +602,7 @@ def main() -> int:
             scene=args.scene,
             data_plane=args.data_plane,
             dynamic=args.dynamic,
+            link=args.link,
             name=args.name,
             cloud_cidrs=tuple(args.cloud_cidr or ()),
         )
@@ -581,6 +645,8 @@ def main() -> int:
                 == "device"
             ):
                 out /= "device"
+            if args.output is None and cfg.get("link"):
+                out /= cfg["link"]
             files = _render(cfg, out, manifest)
             print(
                 json.dumps({"generated": [str(x) for x in files]}, ensure_ascii=False)

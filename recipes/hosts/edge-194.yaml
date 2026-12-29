@@ -1,3 +1,6 @@
+dynamic_ucx:
+  prepend: {LD_LIBRARY_PATH: /home/z00952015/ucx/lib}
+  env: {ASCEND_RT_VISIBLE_DEVICES: 0}
 launch_networks:
   management:
     env: {VLLM_HOST_IP: 76.76.26.194, MASTER_ADDR: 76.76.26.194}
