@@ -4,6 +4,7 @@ import re
 from argparse import ArgumentParser, BooleanOptionalAction
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -38,6 +39,11 @@ def add_options(parser: ArgumentParser) -> None:
         "--link",
         choices=("instance", "request", "static"),
         help="UCX: scan, gateway on-demand, or legacy static",
+    )
+    parser.add_argument(
+        "--gateway",
+        metavar="URL",
+        help="full chat completion URL; required only with --link request",
     )
     parser.add_argument("--data-plane", choices=("host", "device"))
     parser.add_argument("--scene", choices=("lwd_cluster", "edge_share"))
@@ -158,8 +164,28 @@ class Choices:
     max_model_len: int | None = None
     apc: bool | None = None
     link: str | None = None
+    gateway: str | None = None
 
     def apply(self, cfg: dict, loader: type) -> None:
+        if self.link == "request" and not self.gateway:
+            raise ValueError("--link request requires --gateway URL")
+        if self.gateway is not None:
+            if self.link != "request":
+                raise ValueError("--gateway requires --link request")
+            parsed = urlsplit(self.gateway)
+            if (
+                parsed.scheme not in ("http", "https")
+                or not parsed.hostname
+                or parsed.username is not None
+                or parsed.query
+                or parsed.fragment
+                or parsed.port == 0
+                or not parsed.path.endswith("/v1/chat/completions")
+                or any(c.isspace() for c in self.gateway)
+            ):
+                raise ValueError(
+                    "--gateway expects a full HTTP(S) /v1/chat/completions URL without credentials, query or fragment"
+                )
         if self.max_model_len is not None:
             if self.max_model_len < 1:
                 raise ValueError("--max-model-len must be positive")

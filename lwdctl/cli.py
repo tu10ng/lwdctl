@@ -309,7 +309,7 @@ def prepare(
     if mode == "lwd":
         _expand_hosts(cfg, files, common)
         if cfg.get("link"):
-            compile_members(cfg, common, cfg["link"], environment.gateway_urls)
+            compile_members(cfg, common, cfg["link"], choices.gateway)
         else:
             compile_topology(cfg, common, dynamic=bool(choices.dynamic))
     instances = cfg.get("instances", {})
@@ -603,6 +603,7 @@ def main() -> int:
             data_plane=args.data_plane,
             dynamic=args.dynamic,
             link=args.link,
+            gateway=args.gateway,
             name=args.name,
             cloud_cidrs=tuple(args.cloud_cidr or ()),
         )

@@ -124,7 +124,7 @@ def _listeners(
     return bases
 
 
-def compile_members(cfg: dict, common: dict, link: str, gateway_urls: dict) -> None:
+def compile_members(cfg: dict, common: dict, link: str, gateway: str | None) -> None:
     plan = cfg["deployment"]
     if plan.get("scene", "lwd_cluster") != "lwd_cluster":
         raise ValueError("--link instance/request requires lwd_cluster")
@@ -161,12 +161,7 @@ def compile_members(cfg: dict, common: dict, link: str, gateway_urls: dict) -> N
         if link == "request":
             layout["gateway"] = {"enabled": True}
             if role == "edge":
-                model = spec["args"].get("served-model-name")
-                if model not in gateway_urls:
-                    raise ValueError(
-                        f"configure gateway_urls[{model!r}] in env.yaml for --link request"
-                    )
-                layout["gateway"]["url"] = gateway_urls[model]
+                layout["gateway"]["url"] = gateway
             else:
                 layout["coordination"]["listen_host"] = management
         check_launch(layout, member["instances"], common, count=node.get("dp", 1))

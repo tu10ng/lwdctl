@@ -30,13 +30,13 @@ Compare `manifest.yaml` for source revisions and placement, `resolved.yaml` for 
 
 ```bash
 uv run lwdctl generate qwen36 --hosts 194-195 --link instance -o dist/scan
-uv run lwdctl generate qwen36 --hosts 194-195 --link request -o dist/request
+uv run lwdctl generate qwen36 --hosts 194-195 --link request --gateway http://gateway.example:8080/gateway-qwen36/v1/chat/completions -o dist/request
 # On cloud 195, then edge 194, with the corresponding topology beside each script:
 bash dist/request/start_cloud.sh
 EDGE_DEVICE=3 bash dist/request/start_edge.sh
 ```
 
-For request mode set `gateway_urls` in the ignored local environment as in `env.example.yaml`, keyed by the exact served model name (e.g. `qwen3.6`). Supply the full chat route, not a console address or provider credential. The gateway must already route to the desired cloud coordination listener, not the inference API. Selecting hosts does **not** modify or restrict gateway routing. Check both management and transport routes before launch; no network settings are changed.
+Pass `--gateway URL` on every `--link request` command (including `inspect` and `validate`). Other modes reject it. Remove any old `gateway_urls` section from `env.yaml`; there is no fallback or model-based lookup. Supply the full chat route, not a console address or provider credential. The gateway must already route to the desired cloud coordination listener, not the inference API. Selecting hosts does **not** modify or restrict gateway routing. Check both management and transport routes before launch; no network settings are changed.
 
 Instance mode scans only selected cloud IPs at the configured coordination base (18000 by default), with explicit DP rows. Request mode omits discovery and DP rows; vLLM derives DP endpoints from the transport `VLLM_HOST_IP`. Cloud gateway HTTP uses the management address when available. Both modes use identical scripts, stable inventory names and separate per-member topologies. Multi-host example: `--hosts 194,18-189,232 --link instance`; numbered scripts use matching numbered topologies. Default output adds `/instance` or `/request`. The older `--dynamic` form below generates a single scan member only.
 
