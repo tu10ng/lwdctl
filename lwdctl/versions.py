@@ -135,7 +135,7 @@ def manifest_for(
     cfg: dict[str, Any],
     recipe: str,
     *,
-    target: str | None = None,
+    target: str,
     remote: str = "origin",
     vllm_ref: str | None = None,
     ascend_ref: str | None = None,
@@ -144,47 +144,41 @@ def manifest_for(
 ) -> dict[str, Any]:
     sources = {}
     capabilities = {}
-    if target or vllm_ref is not None or ascend_ref is not None:
-        default = None
-        if target:
-            default = "HEAD" if target == "local" else f"{remote}/{TARGETS[target]}"
-        refs = {
-            "vllm": (vllm_repo, default if vllm_ref is None else vllm_ref),
-            "vllm-ascend": (ascend_repo, default if ascend_ref is None else ascend_ref),
-        }
-        for name, (path, ref) in refs.items():
-            if not ref or not ref.strip():
-                raise ValueError(
-                    "provide both --vllm-ref and --ascend-ref or a --target"
-                )
-            local = (
-                target == "local"
-                and (vllm_ref if name == "vllm" else ascend_ref) is None
+    default = "HEAD" if target == "local" else f"{remote}/{TARGETS[target]}"
+    refs = {
+        "vllm": (vllm_repo, default if vllm_ref is None else vllm_ref),
+        "vllm-ascend": (ascend_repo, default if ascend_ref is None else ascend_ref),
+    }
+    for name, (path, ref) in refs.items():
+        if not ref or not ref.strip():
+            raise ValueError("repository refs must not be empty")
+        local = (
+            target == "local" and (vllm_ref if name == "vllm" else ascend_ref) is None
+        )
+        repo = (path or Path(__file__).resolve().parents[2] / name).resolve()
+        if _git(repo, "rev-parse", "--show-prefix"):
+            raise ValueError(f"{repo}: expected a Git repository root")
+        commit = _git(
+            repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"
+        )
+        sources[name] = {"ref": ref, "commit": commit}
+        if local:
+            sources[name].update(
+                worktree=str(repo),
+                dirty=bool(_git(repo, "status", "--porcelain")),
             )
-            repo = (path or Path(__file__).resolve().parents[2] / name).resolve()
-            if _git(repo, "rev-parse", "--show-prefix"):
-                raise ValueError(f"{repo}: expected a Git repository root")
-            commit = _git(
-                repo, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"
-            )
-            sources[name] = {"ref": ref, "commit": commit}
+        if name == "vllm" and (cfg.get("layout") or cfg.get("layouts")):
             if local:
-                sources[name].update(
-                    worktree=str(repo),
-                    dirty=bool(_git(repo, "status", "--porcelain")),
-                )
-            if name == "vllm" and (cfg.get("layout") or cfg.get("layouts")):
-                if local:
-                    raw = (repo / TOPOLOGY).read_bytes()
-                    sources[name]["topology_sha256"] = hashlib.sha256(raw).hexdigest()
-                    source = raw.decode("utf-8")
-                else:
-                    source = _git(repo, "cat-file", "blob", f"{commit}:{TOPOLOGY}")
-                capabilities = _schema(source, str(repo) if local else commit)
+                raw = (repo / TOPOLOGY).read_bytes()
+                sources[name]["topology_sha256"] = hashlib.sha256(raw).hexdigest()
+                source = raw.decode("utf-8")
+            else:
+                source = _git(repo, "cat-file", "blob", f"{commit}:{TOPOLOGY}")
+            capabilities = _schema(source, str(repo) if local else commit)
     if cfg.get("layout"):
         _check_pcp(cfg["layout"], capabilities.get("topology_pcp"))
     return {
-        "target": target or ("custom" if sources else "unlocked"),
+        "target": target,
         "sources": sources,
         "recipe": recipe,
         "capabilities": capabilities,

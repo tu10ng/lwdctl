@@ -7,8 +7,6 @@ from pathlib import Path, PurePosixPath
 
 import yaml
 
-from lwdctl.versions import TARGETS
-
 
 @dataclass(frozen=True)
 class Environment:
@@ -16,7 +14,6 @@ class Environment:
     host_dir: Path | None = None
     weights_root: str | None = None
     repos: dict[str, Path] = field(default_factory=dict)
-    target: str | None = None
     remote: str = "origin"
 
     @classmethod
@@ -27,7 +24,9 @@ class Environment:
                 return cls()
         path = path.expanduser().resolve()
         data = yaml.load(path.read_text(encoding="utf-8"), Loader=loader)
-        keys = {"host_dir", "weights_root", "repos", "target", "remote"}
+        keys = {"host_dir", "weights_root", "repos", "remote"}
+        if isinstance(data, dict) and "target" in data:
+            raise ValueError(f"{path}: remove target; pass --target on every command")
         if isinstance(data, dict) and "gateway_urls" in data:
             raise ValueError(
                 f"{path}: remove gateway_urls; use --link request --gateway URL"
@@ -45,8 +44,6 @@ class Environment:
             isinstance(v, str) and v.strip() for v in (*data.values(), *repos.values())
         ):
             raise ValueError(f"{path}: expected non-empty strings")
-        if data.setdefault("target", "local") not in TARGETS:
-            raise ValueError(f"unknown environment target: {data['target']}")
         if (
             "weights_root" in data
             and not PurePosixPath(data["weights_root"]).is_absolute()

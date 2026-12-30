@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -282,7 +283,7 @@ def main() -> int:
         x.add_argument(
             "-o",
             "--output",
-            help="bundle directory (default: dist/<recipe>/<hosts>/<target>)",
+            help="exact bundle directory (default: timestamped run under dist/)",
         )
         x.add_argument(
             "--env",
@@ -292,6 +293,7 @@ def main() -> int:
         x.add_argument(
             "--target",
             choices=TARGETS,
+            required=True,
             help="local reads working trees; main/v032 read remote-tracking refs",
         )
         x.add_argument("--vllm-ref", help="vllm branch, tag or commit")
@@ -334,14 +336,11 @@ def main() -> int:
             name=args.name,
             cloud_cidrs=tuple(args.cloud_cidr or ()),
         )
-        target = args.target
-        if args.vllm_ref is None and args.ascend_ref is None:
-            target = target or environment.target or "local"
         cfg, manifest = _resolve_bundle(
             recipe,
             choices,
             environment=environment,
-            target=target,
+            target=args.target,
             vllm_ref=args.vllm_ref,
             ascend_ref=args.ascend_ref,
             vllm_repo=args.vllm_repo or environment.repos.get("vllm"),
@@ -374,6 +373,9 @@ def main() -> int:
                 out /= "device"
             if args.output is None and cfg.get("link"):
                 out /= cfg["link"]
+            if args.output is None:
+                out /= datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+                out.mkdir(parents=True, exist_ok=False)
             files = render(cfg, out, manifest)
             print(
                 json.dumps({"generated": [str(x) for x in files]}, ensure_ascii=False)
