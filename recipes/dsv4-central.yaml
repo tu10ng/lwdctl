@@ -1,9 +1,0 @@
-extends: models/dsv4.yaml
-mode: centralized
-common:
-  env:
-    GLOO_SOCKET_IFNAME: '@NIC_NAME'
-    TP_SOCKET_IFNAME: '@NIC_NAME'
-    HCCL_IF_IP: '@VLLM_HOST_IP'
-  args:
-    port: 8765

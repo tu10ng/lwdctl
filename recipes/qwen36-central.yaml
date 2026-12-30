@@ -1,2 +1,0 @@
-extends: models/qwen36.yaml
-mode: centralized

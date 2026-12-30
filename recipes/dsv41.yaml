@@ -1,9 +1,0 @@
-extends: [base.yaml, models/dsv41.yaml]
-common:
-  env: {VLLM_LWD_LOG_LEVEL: INFO}
-instances:
-  edge:
-    role: edge
-    model: /weight/DeepSeek-V4.1-Flash-1017-w4a8
-    args:
-      compilation-config: {cudagraph_mode: NONE}

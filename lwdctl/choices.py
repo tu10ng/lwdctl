@@ -9,9 +9,6 @@ from urllib.parse import urlsplit
 import yaml
 
 PACKAGE = Path(__file__).resolve().parent
-RECIPES = PACKAGE / "recipes"
-if not RECIPES.is_dir():
-    RECIPES = PACKAGE.parent / "recipes"
 
 
 def add_options(parser: ArgumentParser) -> None:
@@ -57,25 +54,7 @@ def add_options(parser: ArgumentParser) -> None:
     )
 
 
-def recipe_file(name: str, mode: str | None) -> Path:
-    path = Path(name)
-    if path.suffix or path.parent != Path("."):
-        return path
-    if not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
-        raise ValueError("expected a model name or recipe path")
-    stem = name.removesuffix("-central") if mode else name
-    if mode == "centralized":
-        stem += "-central"
-    path = RECIPES / f"{stem}.yaml"
-    if not path.is_file():
-        raise ValueError(
-            f"no recipe {path}; check the short name or supply a YAML path"
-        )
-    return path
-
-
 def host_files(
-    recipe: Path,
     hosts: str,
     central: bool,
     dynamic: bool = False,
@@ -99,10 +78,7 @@ def host_files(
                 "expected edge IDs-cloud IDs (194-189); centralized: cloud ID only (189)"
             )
         groups = zip(("edge", "cloud"), hosts.split("-"))
-    root = host_dir or next(
-        (p / "hosts" for p in recipe.resolve().parents if (p / "hosts").is_dir()),
-        RECIPES / "hosts",
-    )
+    root = host_dir or PACKAGE / "hosts"
     result = {}
     for role, group in groups:
         ids = group.split(",")
@@ -250,9 +226,6 @@ def cloud_parallel(
     dp = node.setdefault("data-parallel-size" if central else "dp", defaults.get("dp"))
     if any(type(n) is not int or n < 1 for n in (tp, dp)):
         raise ValueError("recipe cloud_parallel.tp and dp must be positive integers")
-    sizes = cfg.get("cloud_tp_sizes")
-    if sizes and tp not in sizes:
-        raise ValueError(f"cloud TP must be one of {sizes} for this model")
     visible = cloud.get("env", {}).get("ASCEND_RT_VISIBLE_DEVICES")
     if visible == "@CLOUD_DEVICES":
         visible = cloud.get("defaults", {}).get("CLOUD_DEVICES")

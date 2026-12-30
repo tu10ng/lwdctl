@@ -1,6 +1,6 @@
 # lwdctl
 
-`lwdctl` is a small declarative recipe generator for LWD/vLLM development deployments.
+`lwdctl` is a launch script generator for LWD/vLLM development deployments.
 
 The generated Bash files are the delivery artifact and the final launch path. The generator does not start vLLM directly.
 
@@ -18,7 +18,7 @@ uv run lwdctl generate dsv41 --link instance --hosts 194-189 --cloud-tp 2 --clou
 uv run lwdctl generate dsv4 --link instance --hosts 194-189 --apc -o dist/apc
 ```
 
-From elsewhere: `uv run --project /home/nightshift/lwdctl lwdctl generate dsv41 --link instance --hosts 194-189`. The default `env.yaml` lives beside `pyproject.toml` and is ignored by Git. `--env PATH` explicitly selects another file. No environment file is required for sibling source checkouts. Short names use the project's recipes. Explicit recipe paths and output paths remain relative to the caller.
+From elsewhere: `uv run --project /home/nightshift/lwdctl lwdctl generate dsv41 --link instance --hosts 194-189`. The default `env.yaml` lives beside `pyproject.toml` and is ignored by Git. `--env PATH` explicitly selects another file. No environment file is required for sibling source checkouts. Use model names, not YAML recipe paths. Output paths remain relative to the caller.
 
 Select machines **on every command**. For UCX clusters also select `--link instance` or `--link request`. Legacy fixed pairs require `--link static`. Centralized runs take one cloud ID. Neither recipes nor environment files select machines.
 
@@ -43,9 +43,9 @@ Instance mode scans only selected cloud IPs at the configured coordination base 
 ## Current commands
 
 ```bash
-uv run lwdctl validate recipes/qwen36.yaml --link instance --hosts 194-189
-uv run lwdctl inspect recipes/qwen36.yaml --link instance --hosts 194-189
-uv run lwdctl generate qwen36 --link instance --hosts 194-189 --profile no-apc -o dist/qwen
+uv run lwdctl validate qwen36 --link instance --hosts 194-189
+uv run lwdctl inspect qwen36 --link instance --hosts 194-189
+uv run lwdctl generate qwen36 --link instance --hosts 194-189 --no-apc -o dist/qwen
 bash dist/qwen/start_cloud.sh
 bash dist/qwen/start_edge.sh
 ```
@@ -54,40 +54,40 @@ Dynamic pairs use `topology_edge.yaml` and `topology_cloud.yaml` next to the res
 
 The DSV4 LWD scripts include three host-wide sysctl settings. They are **off by default**. Only on a host where these changes are approved, set `LWDCTL_APPLY_SYSCTL=1` when launching the edge or cloud script. This changes kernel settings beyond the server process; a failed sysctl stops startup. Centralized scripts do not apply these settings.
 
-`validate` checks the selected profile, duplicate YAML keys, deployment counts and selected argument constraints. It does not load the installed vLLM or probe network devices. Check each generated script separately with `for s in dist/*/start_*.sh; do bash -n "$s" || exit 1; done`.
+`validate` checks duplicate YAML keys, deployment counts and selected argument constraints. It does not load the installed vLLM or probe network devices. Check each generated script separately with `for s in dist/*/start_*.sh; do bash -n "$s" || exit 1; done`.
 
 ## One-off experiments
 
-Short names and explicit recipe paths default to the local working trees. Use `--target v032` or explicit refs for other revisions.
+All models default to the local working trees. Use `--target v032` or explicit refs for other revisions.
 
 ```bash
 uv run lwdctl generate dsv4 --link instance --hosts 194-189 --cloud-tp 2 --cloud-dp 4
 uv run lwdctl generate dsv4 --centralized --hosts 232 --cloud-tp 8 --cloud-dp 2 -o dist/control
-uv run lwdctl generate glm53 --lwd --link static --hosts 18-232 --profile apc --no-early-recv \
+uv run lwdctl generate glm53 --lwd --link static --hosts 18-232 --apc \
   --set common.args.max-num-seqs=256 --set instances.cloud.env.VLLM_LWD_LOG_LEVEL=DEBUG -o dist/run1
 uv run lwdctl inspect dsv4 --link instance --hosts 194-189 --set deployment.clouds.0.tp=4 --set deployment.clouds.0.dp=2
 ```
 
-All four models support both modes subject to resource limits. Centralized uses only the cloud. The selected machine supplies device lists, NICs and library paths. A host's `model_paths` can remap a baseline model path per role. Check weights on new machines; use `--set instances.edge.model=/path` if needed. Qwen36 defaults to four visible cloud devices. An explicit YAML path never switches recipes.
+All four models support both modes subject to resource limits. Centralized uses only the cloud. The selected machine supplies device lists, NICs and library paths. A host's `model_paths` can remap a baseline model path per role. Check weights on new machines; use `--set instances.edge.model=/path` if needed. Qwen36 defaults to four visible cloud devices.
 
 Each model recipe defines `cloud_parallel: {tp: ..., dp: ...}` shared by centralized and LWD. Defaults: DSV4 and DSV4.1 TP8, Qwen36 TP4, GLM53 TP16 (232); all DP1. Changing hosts or DP **never** resizes TP. Insufficient visible devices cause an error, not an automatic adjustment. Override both explicitly when needed. `--max-model-len` and `--apc` / `--no-apc` override common model arguments. Generation does not guarantee model compatibility: DSV4 Hash routing on ae21874881 rejects DP>1. Use a separate recipe for a different quantized checkpoint, not automatic hardware selection.
 
-Order: machine defaults, recipe, profile, shortcuts, repeated `--set` in order. Values use YAML types; `null` removes a key at that layer. Use `.0` for the first list element. Role-specific settings still override common settings. `--early-recv` and `--no-early-recv` apply to LWD only. Short names write to `dist/<recipe>/<hosts>/<target>`; use distinct `-o` directories for different experiments on the same combination. No source YAML is modified.
+Order: machine defaults, recipe, shortcuts, repeated `--set` in order. Values use YAML types; `null` removes a key at that layer. Use `.0` for the first list element. Role-specific settings still override common settings. `--early-recv` and `--no-early-recv` apply to LWD only. Short names write to `dist/<recipe>/<hosts>/<target>`; use distinct `-o` directories for different experiments on the same combination. No source YAML is modified.
 
 ## Target revisions
 
 ```bash
-uv run lwdctl generate recipes/dsv4.yaml --link static --hosts 194-189 --target main --profile apc -o dist/main
-uv run lwdctl generate recipes/dsv4.yaml --link instance --hosts 194-189 --target v032 -o dist/v032
-uv run lwdctl inspect recipes/dsv4.yaml --link static --hosts 194-189 --vllm-ref 0c34d33ed5 --ascend-ref 4388c8589
-uv run lwdctl validate recipes/dsv4.yaml --link instance --hosts 194-189 --target v032 --ascend-ref HEAD
+uv run lwdctl generate dsv4 --link static --hosts 194-189 --target main --apc -o dist/main
+uv run lwdctl generate dsv4 --link instance --hosts 194-189 --target v032 -o dist/v032
+uv run lwdctl inspect dsv4 --link static --hosts 194-189 --vllm-ref 0c34d33ed5 --ascend-ref 4388c8589
+uv run lwdctl validate dsv4 --link instance --hosts 194-189 --target v032 --ascend-ref HEAD
 ```
 
 `--target local` reads the actual vLLM working-tree topology, including uncommitted edits. Both repositories record HEAD, worktree path and dirty status; the topology digest identifies the inspected bytes. This is not a backup of dirty changes. Explicit `--vllm-ref HEAD --ascend-ref HEAD` instead selects committed files. An explicit pair of refs bypasses the environment target.
 
 `main` and `v032` select local `origin/main` and `origin/releases/v0.32.0` respectively in both repositories (replace `origin` via environment `remote`). A per-repo branch, tag or SHA overrides the preset. Without a preset supply both refs or neither. Paths default to `../vllm` and `../vllm-ascend` relative to the lwdctl checkout for source installs; override with `--vllm-repo` and `--ascend-repo`. Update local refs yourself if needed. No checkout or fetch is requested; revision targets exclude uncommitted edits.
 
-Each generation writes `manifest.yaml` with the preset, effective refs, full commits, profile and detected capabilities. For all targets, `inspect` returns `manifest` and `config`; `validate` includes the manifest in its JSON. Use separate output directories for different bundles.
+Each generation writes `manifest.yaml` with the preset, effective refs, full commits and detected capabilities. For all targets, `inspect` returns `manifest` and `config`; `validate` includes the manifest in its JSON. Use separate output directories for different bundles.
 
 For LWD, the generator reads topology dataclass fields from the selected vLLM commit. It retains or adds `deployment.mode: 0` only where required, removes obsolete null `scramble.device_id` and rejects a non-null value on revisions without that field. If the topology schema cannot be identified, generation stops. Omit `prefill_context_parallel_size` on revisions without the field. Values above 1 require a device cloud and divisible DP rank counts. The Ascend ref is recorded, not checked for runtime PCP support. This does not verify the installed software, full topology, or model compatibility.
 
@@ -112,23 +112,19 @@ uv run lwdctl generate glm53 --data-plane device --hosts 194,18-189,232 --cloud-
 
 ## Static host clusters
 
-Use a top-level `deployment` for one edge and one cloud. For example, `recipes/examples/dsv4-dp4.yaml` changes only the cloud on the eight-device DSV4 host:
-
-```yaml
-extends: ../dsv4.yaml
-deployment:
-  clouds: [{tp: 2, dp: 4}]
-```
+Use explicit experiment options instead of derived YAML files:
 
 ```bash
-uv run lwdctl generate recipes/examples/dsv4-dp4.yaml --link static --hosts 194-189 --target main -o dist/dp4
+uv run lwdctl generate dsv4 --link static --hosts 194-189 --cloud-tp 2 --cloud-dp 4 --target main -o dist/dp4
+uv run lwdctl generate dsv4 --link static --hosts 194-189 --set common.args.max-num-seqs=8 --set common.args.max-num-batched-tokens=4096
+uv run lwdctl generate glm53 --link static --hosts 18-232 --set instances.cloud.args.speculative-config=null
 ```
 
-`deployment.edges` and `deployment.clouds` each contain one mapping per selected machine in CLI order. Lists replace inherited lists. Edge TP and DP default to 1; cloud sizes inherit the recipe. Omit `host` to use the machine transport address before any launch-network overrides, or set it to a concrete LWD transport address (which may differ from the launch IP). The generator fills missing role scripts from `common` and numbers each role independently from 0. Put TP/DP in the deployment only, not in launch args. The generator checks literal visible-device lists, not hardware or model capacity.
+`deployment.edges` and `deployment.clouds` each contain one mapping per selected machine in CLI order. Edge TP and DP default to 1; cloud sizes inherit the recipe. Omit `host` to use the machine transport address before any launch-network overrides, or set it to a concrete LWD transport address (which may differ from the launch IP). The generator fills missing role scripts from `common` and numbers each role independently from 0. Put TP/DP in the deployment only, not in launch args. The generator checks literal visible-device lists, not hardware or model capacity.
 
 The edge **launches with DP 1**. Both topology lists have `cloud.dp` logical entries, with ports only on the cloud. `deployment.ctrl_port` defaults to 5558; `deployment.data_port` defaults to the control base plus `max(2, cloud.dp)`. Each range increments by one per DP. For DP4 the ports are 5558–5561 and 5562–5565. Set both bases explicitly if the machine reserves other ports. No live availability probe is performed.
 
-All models share `recipes/lwd.yaml`: `deployment.scene` defaults to `lwd_cluster`, early receive defaults on only on revisions supporting it, and QoS and host settings belong to `deployment`. For the former GLM scene use `--set deployment.scene=edge_share`. On older revisions only, for the former Qwen36/DSV4.1 settings use `--no-early-recv --set deployment.ctrl_port=5550 --set deployment.data_port=5700`. These options are model-independent. The machine may define a separate launch network; it never changes the generated transport addresses. Static host placement uses one engine per machine; shared frontends are described below. For HCCL use the static device option below. This example checks generation, not inference on the target hardware.
+All models share `lwdctl/recipes/common.py`: `deployment.scene` defaults to `lwd_cluster`, early receive defaults on only on revisions supporting it, and QoS and host settings belong to `deployment`. For the former GLM scene use `--set deployment.scene=edge_share`. On older revisions only, for the former Qwen36/DSV4.1 settings use `--no-early-recv --set deployment.ctrl_port=5550 --set deployment.data_port=5700`. These options are model-independent. The machine may define a separate launch network; it never changes the generated transport addresses. Static host placement uses one engine per machine; shared frontends are described below. For HCCL use the static device option below. This example checks generation, not inference on the target hardware.
 
 ### Multiple independent machines
 
@@ -139,7 +135,7 @@ uv run lwdctl generate dsv4 --link static --hosts 194,18-189,232 --cloud-tp 2 --
   --set deployment.clouds.1.tp=4 --set deployment.edges.1.launch.model=/path/to/weights
 ```
 
-`--hosts` selects comma-separated edges before `-` and clouds after it. Each ID resolves to `recipes/hosts/<role>-<id>.yaml`. Check transport reachability, NICs and weights before combining machines from different networks. A role with one instance keeps `start_edge.sh` or `start_cloud.sh`; otherwise run `start_edge_0.sh`, `start_edge_1.sh`, etc. on the corresponding hosts, each beside the same topology. The manifest lists launch addresses, IDs and parallel sizes for multi-instance bundles. Each independent process group defaults to its own launch IP for `master-addr` in multi-instance mode. Single pairs retain the edge rendezvous.
+`--hosts` selects comma-separated edges before `-` and clouds after it. Each ID resolves to `lwdctl/hosts/<role>-<id>.yaml`. Check transport reachability, NICs and weights before combining machines from different networks. A role with one instance keeps `start_edge.sh` or `start_cloud.sh`; otherwise run `start_edge_0.sh`, `start_edge_1.sh`, etc. on the corresponding hosts, each beside the same topology. The manifest lists launch addresses, IDs and parallel sizes for multi-instance bundles. Each independent process group defaults to its own launch IP for `master-addr` in multi-instance mode. Single pairs retain the edge rendezvous.
 
 `lwd_cluster` connects every edge to every cloud. All clouds must use the same DP, but TP may be explicitly overridden per machine. `--cloud-tp` and `--cloud-dp` apply to all clouds; indexed deployment overrides apply last. Use `instances.cloud` for a shared role template and `deployment.clouds.1.launch` for the second cloud's launch settings. Multi-instance generation enables coordination on every instance, using `placement_only` on edges (no tenant key or prefix-hit scoring). Each cloud DP also listens on `deployment.coord_port + dp_idx`, defaulting to the first port after both other ranges (5566–5569 for DP4). Open these ports only to trusted peers.
 
@@ -164,15 +160,10 @@ Use the local script and topology together on **that node only**. The cloud decl
 
 `--dynamic` replaces `--hosts`; the member name defaults to the host ID, e.g. `cloud-189`. Use `--name` for an explicit unique identity and `-o` for separate experiments. Both scenes use independent engines in dynamic mode, **not** static frontend attachment. Use the same scene on peers. Dynamic membership requires host in_process and compatible sources. Output defaults to `dist/<recipe>/<role-id>/<target>` with the same scene suffix as static mode.
 
-## Recipe model
+## Recipes and migration
 
-- `mode: lwd` (default): one script per edge/cloud instance with its corresponding topology and `lwd_config`.
-- `mode: centralized`: one standalone model-server script, with no topology or LWD config.
-- `layout`: generated output only. Recipes supply `deployment`; the CLI selects machines.
-- `profiles`: optional named overrides such as APC on/off.
+Use the model name (`dsv4`, `dsv41`, `glm53`, `qwen36`) and add `--centralized` for a cloud-only comparison. Replace `--profile apc` / `--profile no-apc` with `--apc` / `--no-apc`. YAML recipe paths and inheritance are no longer supported. If `host_dir` pointed at the old built-in `recipes/hosts`, remove that setting. Custom machine inventories remain standalone YAML files.
 
-Each model has a `recipes/<model>-central.yaml` and a `recipes/<model>.yaml` entry point; both inherit the same cloud model settings under `recipes/models/`.
+Each model has one `lwdctl/recipes/<model>.py`. Its `recipe(centralized)` builds fresh dictionaries using `runtime()` and `bundle()` from `common.py`. Both modes share the cloud settings. For model-specific rules depending on final TP/DP, see `configure_cloud(args)` in `dsv41.py`. To add a model, copy a similar module and add its import and name to `MODELS` in `cli.py`.
 
-Values beginning with `@` refer to a value in the same instance's defaults or environment, for example `ASCEND_RT_VISIBLE_DEVICES: '@CLOUD_DEVICES'`. Strings containing `${NAME}` are emitted as double-quoted shell values so the variable expands when the script runs.
-
-This first version intentionally does not create containers, manage images, provide a web page, or connect to the inference machines. Those can be added after the generated scripts and recipe schema are stable.
+Only direct environment and argument values such as `@NIC_NAME` reference instance defaults or environment variables. Nested JSON is passed through. Shell expressions such as `${EDGE_DEVICE}` expand when the script runs. The tool does not launch processes or connect to inference machines.

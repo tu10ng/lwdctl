@@ -133,8 +133,7 @@ def _check_pcp(layout: dict[str, Any], supported: bool | None) -> None:
 
 def manifest_for(
     cfg: dict[str, Any],
-    recipe: Path,
-    profile: str | None,
+    recipe: str,
     *,
     target: str | None = None,
     remote: str = "origin",
@@ -187,7 +186,6 @@ def manifest_for(
     return {
         "target": target or ("custom" if sources else "unlocked"),
         "sources": sources,
-        "recipe": recipe.stem,
-        "profile": profile,
+        "recipe": recipe,
         "capabilities": capabilities,
     }

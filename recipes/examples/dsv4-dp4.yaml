@@ -1,3 +1,0 @@
-extends: ../dsv4.yaml
-deployment:
-  clouds: [{tp: 2, dp: 4}]

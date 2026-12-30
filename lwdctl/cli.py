@@ -1,10 +1,9 @@
-"""Declarative LWD launch bundle generator."""
+"""LWD launch bundle generator."""
 
 from __future__ import annotations
 
 import argparse
 import json
-import shlex
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -12,13 +11,14 @@ from typing import Any
 
 import yaml
 
-from lwdctl.choices import Choices, add_options, cloud_parallel, host_files, recipe_file
+from lwdctl.choices import Choices, add_options, cloud_parallel, host_files
 from lwdctl.environment import Environment
+from lwdctl.generate import launch, render
+from lwdctl.recipes import dsv4, dsv41, glm53, qwen36
 from lwdctl.topology import check_launch, compile_members, compile_topology
 from lwdctl.versions import TARGETS, adapt_layout, manifest_for
 
-DEFAULT_CHOICES = Choices()
-DEFAULT_ENVIRONMENT = Environment()
+MODELS = {"dsv4": dsv4, "dsv41": dsv41, "glm53": glm53, "qwen36": qwen36}
 
 
 def unique_mapping(loader: yaml.SafeLoader, node: yaml.MappingNode) -> dict[str, Any]:
@@ -40,86 +40,11 @@ UniqueSafeLoader.add_constructor(
 )
 
 
-def deep_merge(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
-    out = dict(a)
-    for k, v in b.items():
-        if isinstance(out.get(k), dict) and isinstance(v, dict):
-            out[k] = deep_merge(out[k], v)
-        else:
-            out[k] = v
-    return out
-
-
-def remove_nulls(target: dict[str, Any], overrides: dict[str, Any]) -> None:
-    for key, value in overrides.items():
-        if value is None:
-            target.pop(key, None)
-        elif isinstance(value, dict) and isinstance(target.get(key), dict):
-            remove_nulls(target[key], value)
-
-
-def load(path: Path, seen: set[Path] | None = None) -> dict[str, Any]:
-    seen = seen or set()
-    path = path.resolve()
-    if path in seen:
-        raise ValueError(f"recipe inheritance cycle: {path}")
+def load(path: Path) -> dict:
     data = yaml.load(path.read_text(encoding="utf-8"), Loader=UniqueSafeLoader)
-    if not isinstance(data, dict):
-        raise TypeError(f"expected a recipe mapping: {path}")
-    if "extends" not in data:
-        return data
-    parents = data.pop("extends")
-    if isinstance(parents, str):
-        parents = [parents]
-    if not isinstance(parents, list) or not parents:
-        raise ValueError(f"extends requires a path or non-empty list: {path}")
-    base: dict[str, Any] = {}
-    for parent in parents:
-        if not isinstance(parent, str) or not parent.strip():
-            raise ValueError(f"invalid parent recipe path in {path}: {parent!r}")
-        base = deep_merge(base, load(path.parent / parent, seen | {path}))
-    replace_instances = data.pop("replace_instances", False)
-    merged = deep_merge(base, data)
-    remove_nulls(merged, data)
-    if replace_instances:
-        merged["instances"] = data.get("instances", {})
-        for section in ("common", "ucx"):
-            if section in data:
-                merged[section] = data[section]
-            else:
-                merged.pop(section, None)
-    return merged
-
-
-def scalar(value: Any) -> str:
-    if value is True:
-        return "true"
-    if value is False:
-        return "false"
-    if value is None:
-        return ""
-    if isinstance(value, (dict, list)):
-        return json.dumps(value, separators=(",", ":"))
-    return str(value)
-
-
-def resolve(value: Any, values: dict[str, Any]) -> Any:
-    if isinstance(value, str) and value.startswith("@"):
-        return values.get(value[1:], value)
-    if isinstance(value, dict):
-        return {k: resolve(v, values) for k, v in value.items()}
-    if isinstance(value, list):
-        return [resolve(v, values) for v in value]
-    return value
-
-
-def shell_env(name: str, value: Any) -> str:
-    text = scalar(value)
-    if isinstance(value, str) and "${" in value:
-        escaped = text.replace("\\", "\\\\").replace('"', '\\"')
-        escaped = escaped.replace("${PYTHONPATH}", "${PYTHONPATH:-}")
-        return f'export {name}="{escaped}"'
-    return f"export {name}={shlex.quote(text)}"
+    if not isinstance(data, dict) or "extends" in data:
+        raise ValueError(f"expected a standalone machine mapping: {path}")
+    return data
 
 
 def _expand_hosts(cfg: dict, files: dict, common: dict) -> None:
@@ -154,15 +79,18 @@ def _expand_hosts(cfg: dict, files: dict, common: dict) -> None:
                 }
                 network_ucx = machine.get("dynamic_ucx", network_ucx)
             if not device:
-                base = deep_merge(base, deep_merge(machine.get("ucx", {}), network_ucx))
-            base = deep_merge(base, machine.get("lwd", {}))
-            base = deep_merge(base, network_settings)
-            spec = deep_merge(spec, deep_merge(machine.get("common", {}), common))
-            spec = deep_merge(spec, base)
+                base = launch(base, machine.get("ucx", {}), network_ucx)
+            spec = launch(
+                spec,
+                machine.get("common", {}),
+                common,
+                base,
+                machine.get("lwd", {}),
+                network_settings,
+            )
             path = machine.get("model_paths", {}).get(common.get("model"), {}).get(role)
             if path:
                 spec["model"] = path
-            spec = deep_merge(spec, template)
             override = node.pop("launch", {})
             if (
                 not isinstance(override, dict)
@@ -170,8 +98,7 @@ def _expand_hosts(cfg: dict, files: dict, common: dict) -> None:
                 or spec.get("role") != role
             ):
                 raise ValueError(f"invalid launch template for {role} {index}")
-            spec = deepcopy(deep_merge(spec, override))
-            remove_nulls(spec, override)
+            spec = deepcopy(launch(common, spec, template, override))
             if not device:
                 master = spec.get("management_ip", spec["env"]["VLLM_HOST_IP"])
                 if (
@@ -201,24 +128,9 @@ def _expand_hosts(cfg: dict, files: dict, common: dict) -> None:
     cfg["instances"] = instances
 
 
-def prepare(
-    recipe_path: Path,
-    profile: str | None = None,
-    choices: Choices = DEFAULT_CHOICES,
-    environment: Environment = DEFAULT_ENVIRONMENT,
-) -> dict[str, Any]:
-    cfg = load(recipe_path)
-    mode = cfg.get("mode", "lwd")
-    if choices.mode and choices.mode != mode:
-        raise ValueError(
-            "mode conflicts with explicit recipe path; use a model name to switch modes"
-        )
-    if {"layout", "layouts", "link"}.intersection(cfg):
-        raise ValueError(
-            "layouts are generated; use deployment, --hosts and --link instead"
-        )
-    if "hosts" in cfg:
-        raise ValueError("remove hosts from the recipe; use --hosts or --dynamic")
+def prepare(model, choices: Choices, environment: Environment) -> dict:
+    mode = choices.mode or "lwd"
+    cfg = model.recipe(mode == "centralized")
     if choices.dynamic and (mode != "lwd" or choices.hosts is not None):
         raise ValueError("--dynamic requires LWD and replaces --hosts")
     hosts = choices.dynamic or choices.hosts
@@ -226,7 +138,6 @@ def prepare(
         raise ValueError("select machines explicitly with --hosts or --dynamic")
     cfg["hosts"] = hosts
     files = host_files(
-        recipe_path,
         hosts,
         mode == "centralized",
         bool(choices.dynamic),
@@ -238,55 +149,11 @@ def prepare(
         cloud.setdefault("defaults", {})["CLOUD_DEVICES"] = cloud["env"][
             "ASCEND_RT_VISIBLE_DEVICES"
         ]
-        cfg = deep_merge({k: machine[k] for k in ("common", "instances")}, cfg)
-    if profile:
-        selected = cfg.get("profiles", {}).get(profile)
-        if selected is None:
-            raise ValueError(f"unknown profile: {profile}")
-        cfg = dict(cfg)
-        cfg.pop("profiles", None)
-        cfg["common"] = deep_merge(cfg.get("common", {}), selected.get("common", {}))
-        for section in ("env", "args", "prepend", "defaults"):
-            if section in selected:
-                cfg["common"][section] = deep_merge(
-                    cfg["common"].get(section, {}), selected[section]
-                )
-        cfg["ucx"] = deep_merge(cfg.get("ucx", {}), selected.get("ucx", {}))
-        if "layout" in selected:
-            raise ValueError("profiles must override deployment, not generated layout")
-        if "deployment" in selected:
-            cfg["deployment"] = deep_merge(
-                cfg.get("deployment", {}), selected["deployment"]
-            )
-
-    def contains_null(value: Any) -> bool:
-        if value is None:
-            return True
-        if isinstance(value, dict):
-            return any(contains_null(item) for item in value.values())
-        if isinstance(value, list):
-            return any(contains_null(item) for item in value)
-        return False
-
-    for profile_spec in cfg.get("profiles", {}).values():
-        if contains_null(profile_spec):
-            raise ValueError("null is only valid to remove an inherited recipe value")
-    if mode == "lwd":
-        plan = cfg.setdefault("deployment", {})
-        for role in ("edge", "cloud"):
-            cfg.setdefault("instances", {}).setdefault(role, {})
-            if role not in files:
-                continue
-            count = len(files[role])
-            nodes = plan.setdefault(role + "s", [{} for _ in range(count)])
-            if (
-                not isinstance(nodes, list)
-                or not nodes
-                or not all(isinstance(n, dict) for n in nodes)
-            ):
-                raise ValueError(
-                    f"expected nonempty deployment.{role}s list of mappings"
-                )
+        cfg["common"] = launch(machine["common"], cfg["common"])
+        cfg["instances"]["cloud"] = launch(cloud, cfg["instances"]["cloud"])
+    else:
+        for role, paths in files.items():
+            cfg["deployment"][role + "s"] = [{} for _ in paths]
     environment.relocate_weights(cfg)
     choices.apply(cfg, UniqueSafeLoader)
     if mode not in ("lwd", "centralized"):
@@ -303,9 +170,7 @@ def prepare(
             )
         if choices.link in ("instance", "request"):
             cfg["link"] = choices.link
-    common = deep_merge(
-        cfg.get("common", {}), cfg.get("ucx", {}) if mode == "lwd" else {}
-    )
+    common = launch(cfg.get("common", {}), cfg.get("ucx", {}) if mode == "lwd" else {})
     if mode == "lwd":
         _expand_hosts(cfg, files, common)
         if cfg.get("link"):
@@ -332,22 +197,15 @@ def prepare(
             raise ValueError(
                 f"invalid instance {name}: check role and fields {sorted(unknown)}"
             )
-        if (
-            spec["role"] == "cloud"
-            and cfg.get("share_engram_on_dp")
-            and spec.get("args", {}).get("data-parallel-size", 1) > 1
-            and "dp_shared_memory"
-            not in common.get("args", {}).get("engram-config", {})
-        ):
-            spec["args"].setdefault("engram-config", {}).setdefault(
-                "dp_shared_memory", True
-            )
-        merged = deep_merge(common, spec)
-        if not merged.get("model"):
+        if mode == "centralized":
+            spec = instances[name] = launch(common, spec)
+        if spec["role"] == "cloud" and hasattr(model, "configure_cloud"):
+            model.configure_cloud(spec["args"])
+        if not spec.get("model"):
             raise ValueError(f"missing model for {name}")
         args = {
             k.replace("_", "-"): v
-            for k, v in merged.get("args", {}).items()
+            for k, v in spec.get("args", {}).items()
             if v is not None
         }
         loader = args.get("model-loader-extra-config", {})
@@ -371,14 +229,13 @@ def prepare(
 
 
 def _resolve_bundle(
-    recipe: Path,
-    profile: str | None,
-    choices: Choices = DEFAULT_CHOICES,
-    environment: Environment = DEFAULT_ENVIRONMENT,
+    recipe: str,
+    choices: Choices,
+    environment: Environment,
     **versions: Any,
 ) -> tuple[dict, dict]:
-    cfg = prepare(recipe, profile, choices, environment)
-    manifest = manifest_for(cfg, recipe, profile, remote=environment.remote, **versions)
+    cfg = prepare(MODELS[recipe.removesuffix("-central")], choices, environment)
+    manifest = manifest_for(cfg, recipe, remote=environment.remote, **versions)
     if environment.path:
         manifest["environment"] = str(environment.path)
     manifest.update(hosts=cfg["hosts"], mode=cfg.get("mode", "lwd"))
@@ -416,155 +273,17 @@ def _resolve_bundle(
     return cfg, manifest
 
 
-def render(
-    recipe_path: Path, out: Path, profile: str | None = None, **versions: Any
-) -> list[Path]:
-    cfg, manifest = _resolve_bundle(recipe_path, profile, **versions)
-    return _render(cfg, out, manifest)
-
-
-def _render(cfg: dict[str, Any], out: Path, manifest: dict[str, Any]) -> list[Path]:
-    mode = cfg.get("mode", "lwd")
-    instances = cfg["instances"]
-    out.mkdir(parents=True, exist_ok=True)
-    if "layout" in cfg:
-        (out / "topology.yaml").write_text(
-            yaml.safe_dump(cfg["layout"], sort_keys=False),
-            encoding="utf-8",
-            newline="\n",
-        )
-    generated = []
-    resolved = {}
-    for name, spec in instances.items():
-        role = spec["role"]
-        merged = deep_merge(
-            cfg.get("common", {}), cfg.get("ucx", {}) if mode == "lwd" else {}
-        )
-        merged = deep_merge(merged, spec)
-        env = merged.get("env", {})
-        defaults = merged.get("defaults", {})
-        env = {k: resolve(v, {**defaults, **env}) for k, v in env.items()}
-        args = {
-            k.replace("_", "-"): resolve(v, {**defaults, **env})
-            for k, v in merged.get("args", {}).items()
-            if v is not None
-        }
-        model = merged["model"]
-        prepend = merged.get("prepend", {})
-        lines = [
-            "#!/usr/bin/env bash",
-            "# Generated by lwdctl. Edit the recipe and regenerate.",
-            "set -euo pipefail",
-            "",
-        ]
-        if mode == "lwd":
-            filename = "topology.yaml"
-            if "layouts" in cfg:
-                filename = f"topology_{name}.yaml"
-                (out / filename).write_text(
-                    yaml.safe_dump(cfg["layouts"][name], sort_keys=False),
-                    encoding="utf-8",
-                    newline="\n",
-                )
-            lines.extend(
-                [
-                    'SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"',
-                    f'TOPOLOGY="${{SCRIPT_DIR}}/{filename}"',
-                ]
-            )
-        if merged.get("sysctl"):
-            lines += [
-                "# Host-wide tuning: opt in explicitly.",
-                'if [[ "${LWDCTL_APPLY_SYSCTL:-0}" == 1 ]]; then',
-            ]
-            for key, value in merged["sysctl"].items():
-                option = "" if key == "kernel.sched_migration_cost_ns" else "-w "
-                lines.append(f"  sysctl {option}{shlex.quote(f'{key}={value}')}")
-            lines.append("fi")
-        for k, v in defaults.items():
-            lines.append(f'export {k}="${{{k}:-{scalar(v)}}}"')
-        for k, v in env.items():
-            raw = merged["env"][k]
-            if (
-                cfg.get("link")
-                and raw in ("@CLOUD_DEVICES", "@NIC_NAME")
-                and raw[1:] in defaults
-            ):
-                v = "${" + raw[1:] + "}"
-            lines.append(shell_env(k, v))
-        for k, v in prepend.items():
-            lines.append(f'export {k}="{scalar(v)}${{{k}:+:${k}}}"')
-        lines += [
-            "",
-            f'MODEL_PATH="${{MODEL_PATH:-{model}}}"',
-            "",
-            'vllm serve "$MODEL_PATH" \\',
-        ]
-        for key, val in args.items():
-            if key == "additional-config":
-                continue
-            flag = "--" + key.replace("_", "-")
-            if (
-                cfg.get("link")
-                and key == "port"
-                and merged["args"].get(key) == "@API_PORT"
-            ):
-                lines.append(f'  {flag} "$API_PORT" \\')
-                continue
-            if val is True:
-                lines.append(f"  {flag} \\")
-            elif val is False:
-                lines.append(f"  --no-{key.replace('_', '-')} \\")
-            else:
-                lines.append(f"  {flag} {shlex.quote(scalar(val))} \\")
-        extra = args.get("additional-config", {})
-        if mode == "lwd":
-            lwd_config = {
-                "path": "${TOPOLOGY}",
-                "role": role,
-            }
-            if "instance_id" in spec:
-                lwd_config["instance_id"] = spec["instance_id"]
-            extra = deep_merge(extra, {"lwd_config": lwd_config})
-        resolved[name] = {
-            "role": role,
-            "model": model,
-            "defaults": defaults,
-            "env": env,
-            "prepend": prepend,
-            "sysctl_opt_in": merged.get("sysctl", {}),
-            "args": {**args, **({"additional-config": extra} if extra else {})},
-        }
-        if extra:
-            encoded = json.dumps(extra, separators=(",", ":")).replace('"', '\\"')
-            lines.append(f'  --additional-config "{encoded}"')
-        else:
-            lines[-1] = lines[-1].removesuffix(" \\")
-        target = out / f"start_{name}.sh"
-        target.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
-        target.chmod(0o755)
-        generated.append(target)
-    (out / "resolved.yaml").write_text(
-        yaml.safe_dump(resolved, sort_keys=True), encoding="utf-8", newline="\n"
-    )
-    (out / "manifest.yaml").write_text(
-        yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8", newline="\n"
-    )
-    return generated
-
-
 def main() -> int:
     p = argparse.ArgumentParser(prog="lwdctl")
     sub = p.add_subparsers(dest="cmd", required=True)
     for cmd in ("validate", "generate", "inspect"):
         x = sub.add_parser(cmd)
-        x.add_argument("recipe")
+        x.add_argument("recipe", help="model: " + ", ".join(MODELS))
         x.add_argument(
             "-o",
             "--output",
-            help="bundle directory (default: dist for explicit paths, dist/<recipe>/<hosts>/<target> for short names)",
+            help="bundle directory (default: dist/<recipe>/<hosts>/<target>)",
         )
-        x.add_argument("--profile")
         x.add_argument(
             "--env",
             type=Path,
@@ -589,7 +308,15 @@ def main() -> int:
     args = p.parse_args()
     try:
         environment = Environment.read(args.env, UniqueSafeLoader)
-        recipe = recipe_file(args.recipe, args.mode)
+        recipe = args.recipe.removesuffix("-central")
+        if recipe not in MODELS:
+            raise ValueError(
+                "use a model name, not a recipe path: " + ", ".join(MODELS)
+            )
+        if not args.mode and args.recipe.endswith("-central"):
+            args.mode = "centralized"
+        if args.mode == "centralized":
+            recipe += "-central"
         choices = Choices(
             args.mode,
             args.hosts,
@@ -612,7 +339,6 @@ def main() -> int:
             target = target or environment.target or "local"
         cfg, manifest = _resolve_bundle(
             recipe,
-            args.profile,
             choices,
             environment=environment,
             target=target,
@@ -632,8 +358,8 @@ def main() -> int:
             print(yaml.safe_dump(cfg, sort_keys=False))
         else:
             out = Path(args.output or "dist")
-            if args.output is None and (recipe != Path(args.recipe) or args.dynamic):
-                out = out / recipe.stem / manifest["hosts"] / manifest["target"]
+            if args.output is None:
+                out = out / recipe / manifest["hosts"] / manifest["target"]
             if (
                 args.output is None
                 and cfg.get("layout", {}).get("deployment", {}).get("scene")
@@ -648,7 +374,7 @@ def main() -> int:
                 out /= "device"
             if args.output is None and cfg.get("link"):
                 out /= cfg["link"]
-            files = _render(cfg, out, manifest)
+            files = render(cfg, out, manifest)
             print(
                 json.dumps({"generated": [str(x) for x in files]}, ensure_ascii=False)
             )
