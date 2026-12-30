@@ -1,14 +1,16 @@
-from .common import bundle, runtime
+from .common import runtime
 
 
-def recipe(centralized: bool) -> dict:
+def recipe(centralized: bool, nic: str, ip: str) -> dict:
     common = runtime()
     common["model"] = "/weight/DeepSeek-V4-Flash-w8a8-mtp"
-    common["defaults"] = {
-        "VLLM_LOGGING_LEVEL": "INFO",
-        "VLLM_LWD_LOG_LEVEL": "INFO",
-        "VLLM_ENGINE_READY_TIMEOUT_S": 1800,
-    }
+    common["env"].update(
+        {
+            "VLLM_LOGGING_LEVEL": "INFO",
+            "VLLM_LWD_LOG_LEVEL": "INFO",
+            "VLLM_ENGINE_READY_TIMEOUT_S": 1800,
+        }
+    )
     common["env"].update(
         {
             "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
@@ -51,19 +53,21 @@ def recipe(centralized: bool) -> dict:
     )
 
     cloud = {
+        "tp": 8,
+        "dp": 1,
         "env": {"HCCL_OP_EXPANSION_MODE": "AIV", "VLLM_ASCEND_ENABLE_FLASHCOMM1": 1},
         "args": {"speculative-config": {"num_speculative_tokens": 1, "method": "mtp"}},
     }
     if centralized:
         common["env"].update(
             {
-                "GLOO_SOCKET_IFNAME": "@NIC_NAME",
-                "TP_SOCKET_IFNAME": "@NIC_NAME",
-                "HCCL_IF_IP": "@VLLM_HOST_IP",
+                "GLOO_SOCKET_IFNAME": nic,
+                "TP_SOCKET_IFNAME": nic,
+                "HCCL_IF_IP": ip,
             }
         )
         common["args"].update({"port": 8765})
-        return bundle(common, cloud, tp=8)
+        return {"common": common, "cloud": cloud}
 
     common["sysctl"] = {
         "vm.swappiness": 0,
@@ -76,4 +80,4 @@ def recipe(centralized: bool) -> dict:
     common["args"].update({"master-port": 29525})
     cloud["args"].update({"port": 7500})
     edge = {"env": {"VLLM_ASCEND_ENABLE_FLASHCOMM1": 0}, "args": {"port": 9725}}
-    return bundle(common, cloud, tp=8, edge=edge)
+    return {"common": common, "cloud": cloud, "edge": edge}

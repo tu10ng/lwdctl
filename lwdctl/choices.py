@@ -2,6 +2,7 @@
 
 import re
 from argparse import ArgumentParser, BooleanOptionalAction
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -48,6 +49,8 @@ def add_options(parser: ArgumentParser) -> None:
     parser.add_argument("--apc", action=BooleanOptionalAction)
     parser.add_argument("--cloud-tp", type=int, help="override only TP; DP stays fixed")
     parser.add_argument("--cloud-dp", type=int)
+    parser.add_argument("--edge-device", metavar="ID")
+    parser.add_argument("--cloud-devices", metavar="ID[,ID...]")
     parser.add_argument("--early-recv", action=BooleanOptionalAction)
     parser.add_argument(
         "--set", dest="overrides", action="append", default=[], metavar="PATH=VALUE"
@@ -91,41 +94,82 @@ def host_files(
     return result
 
 
-def _override(cfg: dict, expression: str, loader: type) -> None:
+def _override(groups: dict, plan: dict | None, expression: str, loader: type) -> None:
     path, sep, raw = expression.partition("=")
     keys = path.split(".")
-    if not sep or not raw.strip() or len(keys) < 2 or any(not k for k in keys):
+    if not sep or not raw.strip() or not all(keys):
         raise ValueError(f"expected --set PATH=VALUE: {expression}")
-    if keys[0] not in {"instances", "common", "ucx", "deployment"}:
-        raise ValueError(f"unsupported override: {path}")
-    if keys[0] == "instances" and (len(keys) < 3 or keys[1] not in cfg["instances"]):
-        raise ValueError(f"unknown instance override: {path}")
-    if keys[0] not in cfg and keys[0] != "common":
-        raise ValueError(f"no {keys[0]} in this recipe")
-    if "args" in keys:
-        index = keys.index("args") + 1
-        if index < len(keys):
-            keys[index] = keys[index].replace("_", "-")
     value = yaml.load(raw, Loader=loader)
-    obj = cfg
-    for key in keys[:-1]:
-        if isinstance(obj, dict):
-            obj = obj.setdefault(key, {})
-        elif isinstance(obj, list) and key.isdecimal() and int(key) < len(obj):
-            obj = obj[int(key)]
-        else:
-            raise ValueError(f"invalid override path: {path}")
-    key = keys[-1]
-    if not isinstance(obj, dict):
-        raise TypeError(f"expected a mapping at {path}")
-    if value is None:
-        obj.pop(key, None)
+    if keys[0] == "deployment":
+        if (
+            plan is None
+            or len(keys) < 2
+            or keys[1] in {"edges", "clouds", "scene", "data_plane_comm", "name"}
+        ):
+            raise ValueError(f"unsupported deployment override: {path}")
+        targets = [plan]
+        keys.pop(0)
     else:
-        obj[key] = value
+        role = keys.pop(0) if keys[0] in ("edge", "cloud") else None
+        if role:
+            targets = groups.get(role, [])
+            if keys and keys[0].isdecimal():
+                index = int(keys.pop(0))
+                targets = targets[index : index + 1]
+        else:
+            targets = [spec for group in groups.values() for spec in group]
+        if not targets or not keys:
+            raise ValueError(f"no matching host or field: {path}")
+        if keys[0] == "args" and len(keys) >= 2:
+            keys[1] = keys[1].replace("_", "-")
+            if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9-]*", keys[1]) or keys[1] in {
+                "tp",
+                "dp",
+                "tensor-parallel-size",
+                "data-parallel-size",
+            }:
+                raise ValueError(f"invalid or managed argument: {path}")
+        elif keys[0] == "env" and len(keys) == 2:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", keys[1]) or keys[1] in {
+                "ASCEND_RT_VISIBLE_DEVICES",
+                "CLOUD_DEVICES",
+                "EDGE_DEVICE",
+            }:
+                raise ValueError(
+                    f"invalid or managed environment variable: {path}; use device options for card selection"
+                )
+        elif not (
+            role
+            and len(keys) == 1
+            and (
+                keys[0] in {"model", "devices", "tp", "dp"}
+                or (keys[0] == "host" and plan is not None)
+            )
+            and value is not None
+        ):
+            raise ValueError(
+                f"unsupported override: {path}; use [edge.|cloud.][args|env].KEY, role fields or deployment.KEY"
+            )
+    for obj in targets:
+        for key in keys[:-1]:
+            if not isinstance(obj, dict):
+                raise TypeError(f"not a mapping: {path}")
+            if value is None and key not in obj:
+                break
+            obj = obj.setdefault(key, {})
+        else:
+            if not isinstance(obj, dict):
+                raise TypeError(f"not a mapping: {path}")
+            if value is None:
+                obj.pop(keys[-1], None)
+            else:
+                obj[keys[-1]] = deepcopy(value)
 
 
 @dataclass(frozen=True)
 class Choices:
+    edge_device: str | None = None
+    cloud_devices: str | None = None
     mode: str | None = None
     hosts: str | None = None
     cloud_tp: int | None = None
@@ -142,7 +186,7 @@ class Choices:
     link: str | None = None
     gateway: str | None = None
 
-    def apply(self, cfg: dict, loader: type) -> None:
+    def apply(self, groups: dict, plan: dict | None, loader: type) -> None:
         if self.link == "request" and not self.gateway:
             raise ValueError("--link request requires --gateway URL")
         if self.gateway is not None:
@@ -162,78 +206,56 @@ class Choices:
                 raise ValueError(
                     "--gateway expects a full HTTP(S) /v1/chat/completions URL without credentials, query or fragment"
                 )
-        if self.max_model_len is not None:
-            if self.max_model_len < 1:
-                raise ValueError("--max-model-len must be positive")
-            cfg["common"]["args"]["max-model-len"] = self.max_model_len
-        if self.apc is not None:
-            cfg["common"]["args"]["enable-prefix-caching"] = self.apc
-        central = cfg.get("mode") == "centralized"
+        if self.max_model_len is not None and self.max_model_len < 1:
+            raise ValueError("--max-model-len must be positive")
         if self.dynamic:
-            plan = cfg["deployment"]
             plan["name"] = self.name or self.dynamic
             if self.cloud_cidrs:
-                plan.setdefault("discovery", {})["cloud_cidrs"] = list(self.cloud_cidrs)
+                plan["discovery"] = {"cloud_cidrs": list(self.cloud_cidrs)}
         elif self.name or self.cloud_cidrs:
             raise ValueError("--name and --cloud-cidr require --dynamic")
-        if self.data_plane:
-            if central:
-                raise ValueError("--data-plane is LWD-only")
-            cfg["deployment"]["data_plane_comm"] = self.data_plane
-        if self.scene:
-            if central:
-                raise ValueError("--scene is LWD-only")
-            cfg["deployment"]["scene"] = self.scene
         if self.early_recv is not None:
-            if central:
+            if plan is None:
                 raise ValueError("--early-recv is LWD-only")
-            cfg.setdefault("deployment", {}).setdefault("feature_ctrl", {})[
-                "enable_early_recv"
-            ] = self.early_recv
-        if self.cloud_tp is not None or self.cloud_dp is not None:
-            if self.dynamic and self.dynamic.startswith("edge-"):
-                raise ValueError("dynamic edges discover cloud parallelism at runtime")
-            if not central and "deployment" not in cfg:
-                raise ValueError("parallel shortcuts need an automatic topology")
-            nodes = (
-                [cfg["instances"]["cloud"].setdefault("args", {})]
-                if central
-                else cfg["deployment"]["clouds"]
-            )
-            for node in nodes:
-                if self.cloud_dp is not None:
-                    node["data-parallel-size" if central else "dp"] = self.cloud_dp
-                if self.cloud_tp is not None:
-                    node["tensor-parallel-size" if central else "tp"] = self.cloud_tp
+            plan["feature_ctrl"]["enable_early_recv"] = self.early_recv
+        for role, fields in (
+            ("edge", {"devices": self.edge_device}),
+            (
+                "cloud",
+                {
+                    "devices": self.cloud_devices,
+                    "tp": self.cloud_tp,
+                    "dp": self.cloud_dp,
+                },
+            ),
+        ):
+            selected = {k: v for k, v in fields.items() if v is not None}
+            if selected and role not in groups:
+                raise ValueError(f"no {role} selected for {list(selected)}")
+            for spec in groups.get(role, []):
+                spec.update(selected)
+                if self.max_model_len is not None:
+                    spec["args"]["max-model-len"] = self.max_model_len
+                if self.apc is not None:
+                    spec["args"]["enable-prefix-caching"] = self.apc
         for expression in self.overrides:
-            _override(cfg, expression, loader)
-        if central:
-            cloud = cfg["instances"]["cloud"]
-            args = cloud.setdefault("args", {})
-            for key in ("tensor-parallel-size", "data-parallel-size"):
-                if key in cfg["common"].get("args", {}):
-                    args.setdefault(key, cfg["common"]["args"].pop(key))
-            cloud_parallel(cloud, args, cfg, central=True)
+            _override(groups, plan, expression, loader)
 
 
-def cloud_parallel(
-    cloud: dict, node: dict, cfg: dict, *, central: bool = False
-) -> None:
-    defaults = cfg.get("cloud_parallel", {})
-    tp = node.setdefault(
-        "tensor-parallel-size" if central else "tp", defaults.get("tp")
-    )
-    dp = node.setdefault("data-parallel-size" if central else "dp", defaults.get("dp"))
+def select_devices(spec: dict) -> None:
+    role = spec["role"]
+    tp, dp = spec["tp"], spec["dp"]
     if any(type(n) is not int or n < 1 for n in (tp, dp)):
-        raise ValueError("recipe cloud_parallel.tp and dp must be positive integers")
-    visible = cloud.get("env", {}).get("ASCEND_RT_VISIBLE_DEVICES")
-    if visible == "@CLOUD_DEVICES":
-        visible = cloud.get("defaults", {}).get("CLOUD_DEVICES")
-    ids = [item.strip() for item in str(visible).split(",")]
-    if not all(item.isdecimal() for item in ids) or len(set(ids)) != len(ids):
-        raise ValueError("expected distinct numeric cloud device IDs")
+        raise ValueError(f"{role} TP and DP must be positive integers")
+    ids = [item.strip() for item in str(spec.pop("devices")).split(",")]
+    if not all(re.fullmatch(r"0|[1-9][0-9]*", item) for item in ids) or len(
+        set(ids)
+    ) != len(ids):
+        raise ValueError(f"expected distinct numeric {role} device IDs")
+    if role == "edge" and len(ids) != 1:
+        raise ValueError("select a single edge device")
     if tp * dp > len(ids):
         raise ValueError(
-            f"cloud TP={tp} x DP={dp} needs {tp * dp} devices, only {len(ids)} visible; "
-            "TP and DP are independent; specify --cloud-tp / --cloud-dp explicitly"
+            f"{role} TP={tp} x DP={dp} needs {tp * dp} devices, only {len(ids)} visible"
         )
+    spec["env"]["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(ids)

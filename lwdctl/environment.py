@@ -63,7 +63,7 @@ class Environment:
 
     def relocate_weights(self, cfg: dict) -> None:
         if self.weights_root:
-            for spec in (cfg.get("common", {}), *cfg["instances"].values()):
+            for spec in cfg.values():
                 if model := spec.get("model"):
                     spec["model"] = str(
                         PurePosixPath(self.weights_root) / PurePosixPath(model).name

@@ -18,11 +18,11 @@ def _keys(obj: Any, allowed: set[str], key: str) -> None:
         raise ValueError(f"{key} expects a mapping with keys {sorted(allowed)}")
 
 
-def _node(node: dict, spec: dict, common: dict) -> tuple[str, int]:
+def _node(node: dict, spec: dict) -> tuple[str, int]:
     role = spec["role"]
     group = role + "s"
     _keys(node, {"host", "tp", "dp"}, group)
-    env = {**common.get("env", {}), **spec.get("env", {})}
+    env = spec["env"]
     host = node.get("host", env.get("VLLM_HOST_IP"))
     if not isinstance(host, str) or not host.strip() or host.startswith(("@", "$")):
         raise ValueError(f"{role} needs a concrete host or VLLM_HOST_IP")
@@ -44,17 +44,10 @@ def _node(node: dict, spec: dict, common: dict) -> tuple[str, int]:
         "data-parallel-start-rank",
         "data-parallel-external-lb",
     }
-    for key in common.get("args", {}).keys() | args.keys():
+    for key in args:
         if key.replace("_", "-") in managed:
-            raise ValueError(f"{role}: remove {key}; use deployment.tp/dp instead")
+            raise ValueError(f"{role}: remove {key}; use {role}.tp/dp instead")
     args.update({"tensor-parallel-size": tp, "data-parallel-size": dp})
-    devices = env.get("ASCEND_RT_VISIBLE_DEVICES")
-    if devices is not None and not str(devices).startswith(("@", "$")):
-        ids = [item.strip() for item in str(devices).split(",")]
-        if not all(ids) or len(set(ids)) != len(ids) or len(ids) < tp * dp:
-            raise ValueError(
-                f"{role}: need at least {tp * dp} distinct visible devices"
-            )
     return host, dp
 
 
@@ -65,8 +58,6 @@ def _share_edge(cfg: dict, count: int) -> None:
     template = cfg["instances"].pop("edge")
     args = template["args"]
     port = args.get("port", 8000)
-    if isinstance(port, str) and port.startswith("@"):
-        port = template.get("defaults", {}).get(port[1:])
     port = _positive(port, "edge HTTP port")
     rpc = _positive(plan.get("rpc_port", 8100), "rpc_port")
     base = _positive(plan.get("api_bind_base_port", 61000), "api_bind_base_port")
@@ -90,8 +81,6 @@ def _share_edge(cfg: dict, count: int) -> None:
         spec["instance_id"] = index
         spec["args"].pop("api_server_count", None)
         spec["args"].update({"port": port + index, "api-server-count": count})
-        if "API_PORT" in spec.get("defaults", {}):
-            spec["defaults"]["API_PORT"] = port + index
         cfg["instances"][f"edge_{index}"] = spec
 
 
@@ -124,7 +113,7 @@ def _listeners(
     return bases
 
 
-def compile_members(cfg: dict, common: dict, link: str, gateway: str | None) -> None:
+def compile_members(cfg: dict, link: str, gateway: str | None) -> None:
     plan = cfg["deployment"]
     if plan.get("scene", "lwd_cluster") != "lwd_cluster":
         raise ValueError("--link instance/request requires lwd_cluster")
@@ -156,7 +145,7 @@ def compile_members(cfg: dict, common: dict, link: str, gateway: str | None) -> 
             else:
                 local.update({k: plan[k] for k in port_keys if k in plan})
         member = {"deployment": local, "instances": {role: spec}}
-        compile_topology(member, common, dynamic=True, request=link == "request")
+        compile_topology(member, dynamic=True, request=link == "request")
         layout = layouts[name] = member["layout"]
         if link == "request":
             layout["gateway"] = {"enabled": True}
@@ -164,10 +153,10 @@ def compile_members(cfg: dict, common: dict, link: str, gateway: str | None) -> 
                 layout["gateway"]["url"] = gateway
             else:
                 layout["coordination"]["listen_host"] = management
-        check_launch(layout, member["instances"], common, count=node.get("dp", 1))
+        check_launch(layout, member["instances"], count=node.get("dp", 1))
 
 
-def _dynamic(cfg: dict, common: dict, layout: dict, request: bool) -> None:
+def _dynamic(cfg: dict, layout: dict, request: bool) -> None:
     plan = cfg["deployment"]
     (spec,) = cfg["instances"].values()
     role = spec["role"]
@@ -181,7 +170,7 @@ def _dynamic(cfg: dict, common: dict, layout: dict, request: bool) -> None:
         r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", plan["name"]
     ):
         raise ValueError("invalid dynamic member name")
-    addr, count = _node(plan[role + "s"][0], spec, common)
+    addr, count = _node(plan[role + "s"][0], spec)
     layout["deployment"]["dynamic_membership"] = True
     layout["name"] = plan["name"]
     layout["coordination"] = {"enabled": True}
@@ -231,7 +220,7 @@ def _endpoints(addr: str, count: int, bases: dict) -> list[dict]:
 
 
 def compile_topology(
-    cfg: dict, common: dict, *, dynamic: bool = False, request: bool = False
+    cfg: dict, *, dynamic: bool = False, request: bool = False
 ) -> None:
     plan = cfg["deployment"]
     keys = {
@@ -283,7 +272,7 @@ def compile_topology(
             layout[key] = plan[key]
     cfg["layout"] = layout
     if dynamic:
-        _dynamic(cfg, common, layout, request)
+        _dynamic(cfg, layout, request)
         return
     edges, clouds = len(plan["edges"]), len(plan["clouds"])
     multi = edges > 1 or clouds > 1
@@ -311,7 +300,7 @@ def compile_topology(
         group = role + "s"
         index = len(layout[group])
         spec["instance_id"] = index
-        addr, dp = _node(plan[group][index], spec, common)
+        addr, dp = _node(plan[group][index], spec)
         if multi and addr in addresses:
             raise ValueError(f"expected distinct transport hosts, got {addr} twice")
         addresses.add(addr)
@@ -368,14 +357,10 @@ def _device_world(cfg: dict) -> None:
         ):
             raise ValueError("device instances must share master-addr and master-port")
         env.update(MASTER_ADDR=addr, MASTER_PORT=port)
-        if env.get("GLOO_SOCKET_IFNAME") == "lo":
-            env["GLOO_SOCKET_IFNAME"] = "@NIC_NAME"
     layout["deployment"]["hccl_world_size"] = cursor
 
 
-def check_launch(
-    layout: dict, instances: dict, common: dict, *, count: int | None = None
-) -> None:
+def check_launch(layout: dict, instances: dict, *, count: int | None = None) -> None:
     cloud = layout["clouds"][0]["dp"] if "clouds" in layout else layout.get("dp", [])
     ports = {
         row[key]
@@ -385,11 +370,7 @@ def check_launch(
     }
     for spec in instances.values():
         role = spec["role"]
-        args = {
-            k.replace("_", "-"): v
-            for src in (common, spec)
-            for k, v in src.get("args", {}).items()
-        }
+        args = spec["args"]
         expected = 1 if role == "edge" else (count or len(cloud))
         launch = args.get("data-parallel-size", args.get("dp", 1))
         if _positive(launch, "data-parallel-size") != expected:
@@ -399,7 +380,5 @@ def check_launch(
         if role == "cloud":
             for key in ("port", "master-port", "data-parallel-rpc-port"):
                 value = args.get(key)
-                if isinstance(value, str) and value.startswith("@"):
-                    value = spec.get("defaults", {}).get(value[1:])
                 if value in ports:
                     raise ValueError(f"cloud {key} conflicts with a topology listener")

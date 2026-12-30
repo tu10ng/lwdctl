@@ -1,10 +1,10 @@
-from .common import bundle, runtime
+from .common import runtime
 
 
-def recipe(centralized: bool) -> dict:
+def recipe(centralized: bool, nic: str, ip: str) -> dict:
     common = runtime()
     common["model"] = "/weight/GLM-5.3-Flash-w8a8"
-    common["defaults"] = {"VLLM_ENGINE_READY_TIMEOUT_S": 1800}
+    common["env"].update({"VLLM_ENGINE_READY_TIMEOUT_S": 1800})
     common["env"].update(
         {
             "HCCL_OP_EXPANSION_MODE": "AIV",
@@ -41,24 +41,22 @@ def recipe(centralized: bool) -> dict:
     )
 
     cloud = {
+        "tp": 16,
+        "dp": 1,
         "args": {
             "speculative-config": {
                 "num_speculative_tokens": 5,
                 "method": "deepseek_mtp",
                 "enforce_eager": False,
             }
-        }
+        },
     }
     if centralized:
-        common["env"].update({"GLOO_SOCKET_IFNAME": "@NIC_NAME"})
-        cloud["defaults"] = {"API_PORT": 9725}
-        cloud["env"] = {"ASCEND_RT_VISIBLE_DEVICES": "@CLOUD_DEVICES"}
-        cloud["args"].update({"port": "@API_PORT"})
-        return bundle(common, cloud, tp=16)
+        common["env"].update({"GLOO_SOCKET_IFNAME": nic})
+        cloud["args"]["port"] = 9725
+        return {"common": common, "cloud": cloud}
 
-    common["defaults"].update(
-        {"VLLM_LOGGING_LEVEL": "INFO", "VLLM_LWD_LOG_LEVEL": "INFO"}
-    )
+    common["env"].update({"VLLM_LOGGING_LEVEL": "INFO", "VLLM_LWD_LOG_LEVEL": "INFO"})
     common["env"].update({"GLOO_SOCKET_IFNAME": "lo"})
     common["args"].update({"master-port": 29998})
     cloud["args"].update({"port": 8998})
@@ -69,4 +67,4 @@ def recipe(centralized: bool) -> dict:
             "compilation-config": {"cudagraph_mode": "NONE"},
         }
     }
-    return bundle(common, cloud, tp=16, edge=edge)
+    return {"common": common, "cloud": cloud, "edge": edge}

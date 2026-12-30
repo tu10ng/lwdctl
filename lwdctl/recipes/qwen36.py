@@ -1,19 +1,23 @@
-from .common import bundle, runtime
+from .common import runtime
+
+MANAGEMENT = True
 
 
-def recipe(centralized: bool) -> dict:
+def recipe(centralized: bool, nic: str, ip: str) -> dict:
     common = runtime()
     common["model"] = "/weight/Qwen3.6-27B"
-    common["defaults"] = {
-        "VLLM_LOGGING_LEVEL": "INFO",
-        "VLLM_ENGINE_READY_TIMEOUT_S": 3600,
-    }
     common["env"].update(
         {
-            "HCCL_IF_IP": "@VLLM_HOST_IP",
-            "GLOO_SOCKET_IFNAME": "@NIC_NAME",
-            "TP_SOCKET_IFNAME": "@NIC_NAME",
-            "HCCL_SOCKET_IFNAME": "@NIC_NAME",
+            "VLLM_LOGGING_LEVEL": "INFO",
+            "VLLM_ENGINE_READY_TIMEOUT_S": 3600,
+        }
+    )
+    common["env"].update(
+        {
+            "HCCL_IF_IP": ip,
+            "GLOO_SOCKET_IFNAME": nic,
+            "TP_SOCKET_IFNAME": nic,
+            "HCCL_SOCKET_IFNAME": nic,
             "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True",
             "HCCL_OP_EXPANSION_MODE": "AIV",
             "HCCL_BUFFSIZE": 1024,
@@ -44,10 +48,11 @@ def recipe(centralized: bool) -> dict:
     )
 
     cloud = {
-        "defaults": {"CLOUD_DEVICES": "0,1,2,3", "API_PORT": 9726},
-        "env": {"ASCEND_RT_VISIBLE_DEVICES": "@CLOUD_DEVICES"},
+        "tp": 4,
+        "dp": 1,
+        "devices": "0,1,2,3",
         "args": {
-            "port": "@API_PORT",
+            "port": 9726,
             "gpu-memory-utilization": 0.92,
             "speculative-config": {
                 "method": "qwen3_5_mtp",
@@ -60,15 +65,14 @@ def recipe(centralized: bool) -> dict:
         },
     }
     if centralized:
-        return bundle(common, cloud, tp=4)
+        return {"common": common, "cloud": cloud}
 
-    common["defaults"]["VLLM_LWD_LOG_LEVEL"] = "INFO"
+    common["env"]["VLLM_LWD_LOG_LEVEL"] = "INFO"
     edge = {
-        "defaults": {"API_PORT": 9725},
         "args": {
-            "port": "@API_PORT",
+            "port": 9725,
             "gpu-memory-utilization": 0.95,
             "compilation-config": {"cudagraph_mode": "NONE"},
         },
     }
-    return bundle(common, cloud, tp=4, edge=edge, management=True)
+    return {"common": common, "cloud": cloud, "edge": edge}

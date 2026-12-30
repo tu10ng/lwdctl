@@ -5,17 +5,17 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-from lwdctl.choices import Choices, add_options, cloud_parallel, host_files
+from lwdctl.choices import Choices, add_options, host_files, select_devices
 from lwdctl.environment import Environment
 from lwdctl.generate import launch, render
 from lwdctl.recipes import dsv4, dsv41, glm53, qwen36
+from lwdctl.recipes.common import deployment, ucx
 from lwdctl.topology import check_launch, compile_members, compile_topology
 from lwdctl.versions import TARGETS, adapt_layout, manifest_for
 
@@ -48,158 +48,136 @@ def load(path: Path) -> dict:
     return data
 
 
-def _expand_hosts(cfg: dict, files: dict, common: dict) -> None:
-    templates = cfg["instances"]
-    plan = cfg["deployment"]
-    if set(templates) != {"edge", "cloud"}:
-        raise ValueError("expected edge and cloud role templates")
-    network = cfg.pop("launch_network", None)
-    device = plan.get("data_plane_comm") == "device"
-    instances = {}
-    for role, paths in files.items():
-        template = templates[role]
-        nodes = plan.get(role + "s")
-        if not isinstance(nodes, list) or not nodes or len(nodes) != len(paths):
-            raise ValueError(f"deployment.{role}s must match the selected hosts")
-        for index, node in enumerate(nodes):
-            if not isinstance(node, dict):
-                raise TypeError(f"expected a mapping for {role} {index}")
-            spec = {"role": role}
-            machine = load(paths[index])
-            base = machine["instances"][role]
-            node.setdefault("host", base["env"]["VLLM_HOST_IP"])
-            network_settings = dict(machine.get("launch_networks", {}).get(network, {}))
-            network_ucx = network_settings.pop("ucx", {})
-            if cfg.get("link"):
-                management = network_settings.get("env", {}).get(
-                    "VLLM_HOST_IP", node["host"]
-                )
-                spec.update(member_name=paths[index].stem, management_ip=management)
-                network_settings = {
-                    "env": {"HCCL_IF_IP": management, "MASTER_ADDR": management}
-                }
-                network_ucx = machine.get("dynamic_ucx", network_ucx)
-            if not device:
-                base = launch(base, machine.get("ucx", {}), network_ucx)
-            spec = launch(
-                spec,
-                machine.get("common", {}),
-                common,
-                base,
-                machine.get("lwd", {}),
-                network_settings,
-            )
-            path = machine.get("model_paths", {}).get(common.get("model"), {}).get(role)
-            if path:
-                spec["model"] = path
-            override = node.pop("launch", {})
-            if (
-                not isinstance(override, dict)
-                or "role" in override
-                or spec.get("role") != role
-            ):
-                raise ValueError(f"invalid launch template for {role} {index}")
-            spec = deepcopy(launch(common, spec, template, override))
-            if not device:
-                master = spec.get("management_ip", spec["env"]["VLLM_HOST_IP"])
-                if (
-                    role == "cloud"
-                    and "edge" in instances
-                    and len(plan["edges"]) == len(nodes) == 1
-                ):
-                    # Preserve the original pair rendezvous on the edge.
-                    edge = instances["edge"]
-                    master = edge.get("management_ip", edge["env"]["VLLM_HOST_IP"])
-                spec.setdefault("args", {}).setdefault("master-addr", master)
-                if "MASTER_ADDR" in spec["env"]:
-                    spec["env"]["MASTER_ADDR"] = spec["args"]["master-addr"]
-            if cfg.get("link"):
-                # Keep rendezvous on management, runtime-derived DP endpoints on UCX.
-                if spec["env"]["VLLM_HOST_IP"] != node["host"]:
-                    raise ValueError("dynamic VLLM_HOST_IP must match transport host")
-                if role == "edge":
-                    spec.setdefault("defaults", {}).setdefault(
-                        "EDGE_DEVICE", spec["env"]["ASCEND_RT_VISIBLE_DEVICES"]
-                    )
-                    spec["env"]["ASCEND_RT_VISIBLE_DEVICES"] = "${EDGE_DEVICE}"
-            if role == "cloud":
-                cloud_parallel(spec, node, cfg)
-            name = role if len(nodes) == 1 else f"{role}_{index}"
-            instances[name] = spec
-    cfg["instances"] = instances
+def _machine(
+    model, path: Path, role: str, choices: Choices, environment: Environment
+) -> dict:
+    machine = load(path)
+    if not {"host", "nic", "devices"} <= machine.keys():
+        raise ValueError(
+            f"{path}: inventory requires host, nic and devices at the top level"
+        )
+    central = choices.mode == "centralized"
+    dynamic = choices.link in ("instance", "request")
+    device = choices.data_plane == "device"
+    nic, host = machine["nic"], machine["host"]
+    network = {}
+    if not central and getattr(model, "MANAGEMENT", False):
+        network = machine.get("launch_networks", {}).get("management", {})
+    management = network.get("env", {}).get("VLLM_HOST_IP", host)
+    recipe = model.recipe(central, nic, management)
+    environment.relocate_weights(recipe)
+    common = recipe["common"]
+    mapped = machine.get("model_paths", {}).get(common.get("model"), {}).get(role)
+    if not central and mapped:
+        common["model"] = mapped
+    base = {k: machine[k] for k in ("env", "args", "prepend") if k in machine}
+    base.setdefault("env", {})["VLLM_HOST_IP"] = host
+    if machine.get("hccl_nic"):
+        base["env"]["HCCL_SOCKET_IFNAME"] = nic
+    if not central and machine.get("lwd_tp_nic"):
+        base["env"]["TP_SOCKET_IFNAME"] = nic
+    devices = machine["devices"]
+    extra = network.get("ucx", {})
+    if dynamic:
+        devices = machine.get("dynamic_devices", devices)
+        network = {"env": {"HCCL_IF_IP": management, "MASTER_ADDR": management}}
+        extra = machine.get("dynamic_ucx", extra)
+    transport = (
+        {} if central or device else launch(ucx(), machine.get("ucx", {}), extra)
+    )
+    spec = launch(
+        {"role": role, "host": host, "devices": devices, "tp": 1, "dp": 1},
+        common,
+        base,
+        transport,
+        {"env": network.get("env", {})},
+        recipe[role],
+    )
+    if dynamic:
+        spec.update(member_name=path.stem, management_ip=management)
+    if device and spec["env"].get("GLOO_SOCKET_IFNAME") == "lo":
+        spec["env"]["GLOO_SOCKET_IFNAME"] = nic
+    return spec
 
 
 def prepare(model, choices: Choices, environment: Environment) -> dict:
-    mode = choices.mode or "lwd"
-    cfg = model.recipe(mode == "centralized")
-    if choices.dynamic and (mode != "lwd" or choices.hosts is not None):
+    central = choices.mode == "centralized"
+    if choices.dynamic and (central or choices.hosts is not None):
         raise ValueError("--dynamic requires LWD and replaces --hosts")
     hosts = choices.dynamic or choices.hosts
     if not hosts:
         raise ValueError("select machines explicitly with --hosts or --dynamic")
-    cfg["hosts"] = hosts
-    files = host_files(
-        hosts,
-        mode == "centralized",
-        bool(choices.dynamic),
-        environment.host_dir,
-    )
-    if mode == "centralized":
-        machine = load(files["cloud"][0])
-        cloud = machine["instances"]["cloud"]
-        cloud.setdefault("defaults", {})["CLOUD_DEVICES"] = cloud["env"][
-            "ASCEND_RT_VISIBLE_DEVICES"
-        ]
-        cfg["common"] = launch(machine["common"], cfg["common"])
-        cfg["instances"]["cloud"] = launch(cloud, cfg["instances"]["cloud"])
-    else:
-        for role, paths in files.items():
-            cfg["deployment"][role + "s"] = [{} for _ in paths]
-    environment.relocate_weights(cfg)
-    choices.apply(cfg, UniqueSafeLoader)
-    if mode not in ("lwd", "centralized"):
-        raise ValueError(f"unsupported deployment mode: {mode}")
-    device = cfg.get("deployment", {}).get("data_plane_comm") == "device"
-    if choices.link and (mode != "lwd" or choices.dynamic or device):
+    files = host_files(hosts, central, bool(choices.dynamic), environment.host_dir)
+    device = choices.data_plane == "device"
+    if central and (choices.scene or choices.data_plane):
+        raise ValueError("--scene and --data-plane are LWD-only")
+    if choices.link and (central or choices.dynamic or device):
         raise ValueError("--link requires UCX and --hosts")
-    if device:
-        cfg.pop("ucx", None)
-    elif mode == "lwd" and not choices.dynamic:
-        if not choices.link and cfg["deployment"].get("scene") != "edge_share":
-            raise ValueError(
-                "select --link instance or --link request (legacy: --link static)"
-            )
-        if choices.link in ("instance", "request"):
-            cfg["link"] = choices.link
-    common = launch(cfg.get("common", {}), cfg.get("ucx", {}) if mode == "lwd" else {})
-    if mode == "lwd":
-        _expand_hosts(cfg, files, common)
-        if cfg.get("link"):
-            compile_members(cfg, common, cfg["link"], choices.gateway)
-        else:
-            compile_topology(cfg, common, dynamic=bool(choices.dynamic))
-    instances = cfg.get("instances", {})
-    if not instances:
-        raise ValueError("recipe has no instances")
-    if mode == "centralized" and (len(instances) != 1 or "deployment" in cfg):
-        raise ValueError("centralized requires one instance and no deployment")
+    if not (
+        central
+        or choices.dynamic
+        or device
+        or choices.link
+        or choices.scene == "edge_share"
+    ):
+        raise ValueError(
+            "select --link instance or --link request (legacy: --link static)"
+        )
+    plan = None if central else deployment()
+    if plan is not None:
+        if choices.scene:
+            plan["scene"] = choices.scene
+        if choices.data_plane:
+            plan["data_plane_comm"] = choices.data_plane
+    groups = {
+        role: [_machine(model, path, role, choices, environment) for path in paths]
+        for role, paths in files.items()
+    }
+    choices.apply(groups, plan, UniqueSafeLoader)
+    instances = {}
+    cfg = {"hosts": hosts, "instances": instances}
+    if central:
+        cfg["mode"] = "centralized"
+    else:
+        cfg["deployment"] = plan
+    if choices.link in ("instance", "request"):
+        cfg["link"] = choices.link
+    for role, group in groups.items():
+        for index, spec in enumerate(group):
+            select_devices(spec)
+            node = {key: spec.pop(key) for key in ("host", "tp", "dp")}
+            args, env = spec["args"], spec["env"]
+            if not env.get("VLLM_HOST_IP"):
+                raise ValueError("VLLM_HOST_IP is required")
+            if central:
+                args.update(
+                    {
+                        "tensor-parallel-size": node["tp"],
+                        "data-parallel-size": node["dp"],
+                    }
+                )
+            else:
+                plan.setdefault(role + "s", []).append(node)
+                if cfg.get("link") and env.get("VLLM_HOST_IP") != node["host"]:
+                    raise ValueError("dynamic VLLM_HOST_IP must match transport host")
+                if not device:
+                    master = (
+                        instances["edge"]
+                        if role == "cloud" and "edge" in instances and len(group) == 1
+                        else spec
+                    )
+                    args.setdefault(
+                        "master-addr",
+                        master.get("management_ip", master["env"]["VLLM_HOST_IP"]),
+                    )
+                    if "MASTER_ADDR" in env:
+                        env["MASTER_ADDR"] = args["master-addr"]
+            instances[role if len(group) == 1 else f"{role}_{index}"] = spec
+    if cfg.get("link"):
+        compile_members(cfg, choices.link, choices.gateway)
+    elif not central:
+        compile_topology(cfg, dynamic=bool(choices.dynamic))
     for name, spec in instances.items():
-        unknown = set(spec) - {
-            "instance_id",
-            "role",
-            "model",
-            "env",
-            "defaults",
-            "args",
-            "prepend",
-            "sysctl",
-        }
-        if unknown or spec.get("role") not in ("edge", "cloud"):
-            raise ValueError(
-                f"invalid instance {name}: check role and fields {sorted(unknown)}"
-            )
-        if mode == "centralized":
-            spec = instances[name] = launch(common, spec)
         if spec["role"] == "cloud" and hasattr(model, "configure_cloud"):
             model.configure_cloud(spec["args"])
         if not spec.get("model"):
@@ -209,6 +187,10 @@ def prepare(model, choices: Choices, environment: Environment) -> dict:
             for k, v in spec.get("args", {}).items()
             if v is not None
         }
+        if "port" in args and (
+            type(args["port"]) is not int or not 1 <= args["port"] <= 65535
+        ):
+            raise ValueError("expected port in 1..65535")
         loader = args.get("model-loader-extra-config", {})
         if not isinstance(loader, dict):
             raise yaml.YAMLError("model-loader-extra-config must be a mapping")
@@ -225,7 +207,7 @@ def prepare(model, choices: Choices, environment: Environment) -> dict:
         if "lwd_config" in args.get("additional-config", {}):
             raise ValueError("lwd_config is managed by lwdctl")
     if "layout" in cfg:
-        check_launch(cfg["layout"], instances, common)
+        check_launch(cfg["layout"], instances)
     return cfg
 
 
@@ -320,6 +302,8 @@ def main() -> int:
         if args.mode == "centralized":
             recipe += "-central"
         choices = Choices(
+            args.edge_device,
+            args.cloud_devices,
             args.mode,
             args.hosts,
             args.cloud_tp,

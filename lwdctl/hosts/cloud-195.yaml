@@ -1,21 +1,20 @@
-common:
-  defaults: {NIC_NAME: enp189s0f0}
-  prepend:
-    LD_PRELOAD: /usr/local/Ascend/cann-9.2.1/aarch64-linux/lib64/libjemalloc.so
-instances:
-  cloud:
-    env:
-      VLLM_HOST_IP: 195.32.1.2
-      ASCEND_RT_VISIBLE_DEVICES: '0,1,2,3'
-      HCCL_SOCKET_IFNAME: '@NIC_NAME'
-lwd:
-  env: {TP_SOCKET_IFNAME: '@NIC_NAME'}
+nic: enp189s0f0
+host: 195.32.1.2
+devices: 0,1,2,3
+prepend:
+  LD_PRELOAD: /usr/local/Ascend/cann-9.2.1/aarch64-linux/lib64/libjemalloc.so
+hccl_nic: true
 launch_networks:
   management:
-    env: {VLLM_HOST_IP: 76.76.26.195, MASTER_ADDR: 76.76.26.195}
+    env:
+      VLLM_HOST_IP: 76.76.26.195
+      MASTER_ADDR: 76.76.26.195
 ucx:
-  env: {UCX_NET_DEVICES: 'rocep67s0f0:1,enp67s0f0np0'}
-  prepend: {LD_LIBRARY_PATH: /home/z00952015/ucx/lib}
+  env:
+    UCX_NET_DEVICES: rocep67s0f0:1,enp67s0f0np0
+  prepend:
+    LD_LIBRARY_PATH: /home/z00952015/ucx/lib
 model_paths:
   /weight/Qwen3.6-27B:
     cloud: /home/Qwen3.6-27B
+lwd_tp_nic: true

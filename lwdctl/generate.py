@@ -13,7 +13,7 @@ def launch(*parts: dict) -> dict:
     result = {}
     for part in parts:
         for key, value in part.items():
-            if key not in {"env", "defaults", "prepend", "args", "sysctl"}:
+            if key not in {"env", "prepend", "args", "sysctl"}:
                 result[key] = value
                 continue
             section = result.setdefault(key, {})
@@ -40,12 +40,6 @@ def scalar(value: Any) -> str:
     return str(value)
 
 
-def resolve(value: Any, values: dict) -> Any:
-    if isinstance(value, str) and value.startswith("@"):
-        return values.get(value[1:], value)
-    return value
-
-
 def shell_env(name: str, value: Any) -> str:
     text = scalar(value)
     if isinstance(value, str) and "${" in value:
@@ -70,13 +64,7 @@ def render(cfg: dict[str, Any], out: Path, manifest: dict[str, Any]) -> list[Pat
     for name, spec in instances.items():
         role = spec["role"]
         env = spec.get("env", {})
-        defaults = spec.get("defaults", {})
-        env = {k: resolve(v, {**defaults, **env}) for k, v in env.items()}
-        args = {
-            k.replace("_", "-"): resolve(v, {**defaults, **env})
-            for k, v in spec.get("args", {}).items()
-            if v is not None
-        }
+        args = spec["args"]
         model = spec["model"]
         prepend = spec.get("prepend", {})
         lines = [
@@ -109,17 +97,18 @@ def render(cfg: dict[str, Any], out: Path, manifest: dict[str, Any]) -> list[Pat
                 option = "" if key == "kernel.sched_migration_cost_ns" else "-w "
                 lines.append(f"  sysctl {option}{shlex.quote(f'{key}={value}')}")
             lines.append("fi")
-        for k, v in defaults.items():
-            lines.append(f'export {k}="${{{k}:-{scalar(v)}}}"')
         for k, v in env.items():
-            raw = spec["env"][k]
-            if (
-                cfg.get("link")
-                and raw in ("@CLOUD_DEVICES", "@NIC_NAME")
-                and raw[1:] in defaults
-            ):
-                v = "${" + raw[1:] + "}"
-            lines.append(shell_env(k, v))
+            if k == "ASCEND_RT_VISIBLE_DEVICES":
+                key = "EDGE_DEVICE" if role == "edge" else "CLOUD_DEVICES"
+                lines.append(f'export {k}="${{{key}:-{v}}}"')
+            elif k in {
+                "VLLM_LOGGING_LEVEL",
+                "VLLM_LWD_LOG_LEVEL",
+                "VLLM_ENGINE_READY_TIMEOUT_S",
+            }:
+                lines.append(f"export {k}=${{{k}:-{shlex.quote(str(v))}}}")
+            else:
+                lines.append(shell_env(k, v))
         for k, v in prepend.items():
             lines.append(f'export {k}="{scalar(v)}${{{k}:+:${k}}}"')
         lines += [
@@ -132,12 +121,8 @@ def render(cfg: dict[str, Any], out: Path, manifest: dict[str, Any]) -> list[Pat
             if key == "additional-config":
                 continue
             flag = "--" + key.replace("_", "-")
-            if (
-                cfg.get("link")
-                and key == "port"
-                and spec["args"].get(key) == "@API_PORT"
-            ):
-                lines.append(f'  {flag} "$API_PORT" \\')
+            if cfg.get("link") and key == "port":
+                lines.append(f'  {flag} "${{API_PORT:-{val}}}" \\')
                 continue
             if val is True:
                 lines.append(f"  {flag} \\")
@@ -157,7 +142,6 @@ def render(cfg: dict[str, Any], out: Path, manifest: dict[str, Any]) -> list[Pat
         resolved[name] = {
             "role": role,
             "model": model,
-            "defaults": defaults,
             "env": env,
             "prepend": prepend,
             "sysctl_opt_in": spec.get("sysctl", {}),

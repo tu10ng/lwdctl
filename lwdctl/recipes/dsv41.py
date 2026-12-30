@@ -1,18 +1,22 @@
-from .common import bundle, runtime
+from .common import runtime
+
+MANAGEMENT = True
 
 
-def recipe(centralized: bool) -> dict:
+def recipe(centralized: bool, nic: str, ip: str) -> dict:
     common = runtime()
-    common["defaults"] = {
-        "VLLM_LOGGING_LEVEL": "INFO",
-        "VLLM_ENGINE_READY_TIMEOUT_S": 3600,
-    }
     common["env"].update(
         {
-            "GLOO_SOCKET_IFNAME": "@NIC_NAME",
-            "TP_SOCKET_IFNAME": "@NIC_NAME",
-            "HCCL_SOCKET_IFNAME": "@NIC_NAME",
-            "HCCL_IF_IP": "@VLLM_HOST_IP",
+            "VLLM_LOGGING_LEVEL": "INFO",
+            "VLLM_ENGINE_READY_TIMEOUT_S": 3600,
+        }
+    )
+    common["env"].update(
+        {
+            "GLOO_SOCKET_IFNAME": nic,
+            "TP_SOCKET_IFNAME": nic,
+            "HCCL_SOCKET_IFNAME": nic,
+            "HCCL_IF_IP": ip,
         }
     )
     common["args"].update(
@@ -35,6 +39,8 @@ def recipe(centralized: bool) -> dict:
     )
 
     cloud = {
+        "tp": 8,
+        "dp": 1,
         "model": "/home/nightshift/weights/DeepSeek-V4.1-Flash-1017-w4a8",
         "args": {
             "enable-expert-parallel": True,
@@ -59,14 +65,14 @@ def recipe(centralized: bool) -> dict:
         },
     }
     if centralized:
-        return bundle(common, cloud, tp=8)
+        return {"common": common, "cloud": cloud}
 
     common["env"].update({"VLLM_LWD_LOG_LEVEL": "INFO"})
     edge = {
         "model": "/weight/DeepSeek-V4.1-Flash-1017-w4a8",
         "args": {"compilation-config": {"cudagraph_mode": "NONE"}},
     }
-    return bundle(common, cloud, tp=8, edge=edge, management=True)
+    return {"common": common, "cloud": cloud, "edge": edge}
 
 
 def configure_cloud(args: dict) -> None:
