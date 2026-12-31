@@ -6,6 +6,7 @@ import ast
 import hashlib
 import os
 import subprocess
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,7 @@ def _schema(source: str, commit: str) -> dict[str, bool]:
         if not required <= fields.get(name, set()):
             raise ValueError(f"unknown {name} schema at {commit}:{TOPOLOGY}")
     return {
+        "placement_only": "placement_only" in fields.get("LwdCoordination", set()),
         "dynamic_membership": "dynamic_membership" in fields["LwdDeployment"],
         "on_demand": "membership_mode" in fields.get("LwdTopology", set()),
         "early_recv": "enable_early_recv" in fields.get("LwdFeatures", set()),
@@ -64,8 +66,11 @@ def _schema(source: str, commit: str) -> dict[str, bool]:
 def adapt_layout(layout: dict, capabilities: dict) -> dict:
     if not capabilities:
         return layout
-    result = dict(layout)
-    deployment = dict(layout["deployment"])
+    result = deepcopy(layout)
+    if not capabilities["placement_only"]:
+        for member in [result, *result.get("edges", [])]:
+            member.get("coordination", {}).pop("placement_only", None)
+    deployment = result["deployment"]
     if deployment.get("dynamic_membership") and not capabilities["dynamic_membership"]:
         raise ValueError("selected vllm revision does not support dynamic membership")
     if (
@@ -77,10 +82,9 @@ def adapt_layout(layout: dict, capabilities: dict) -> dict:
         deployment.setdefault("mode", 0)
     else:
         deployment.pop("mode", None)
-    result["deployment"] = deployment
     if "gateway" in layout and not capabilities["on_demand"]:
         raise ValueError("selected vllm revision does not support request-level links")
-    features = result["feature_ctrl"] = dict(layout.get("feature_ctrl", {}))
+    features = result.setdefault("feature_ctrl", {})
     if capabilities["early_recv"]:
         features.setdefault("enable_early_recv", True)
     elif "enable_early_recv" in features:
@@ -93,10 +97,7 @@ def adapt_layout(layout: dict, capabilities: dict) -> dict:
             raise ValueError(
                 "selected vllm revision does not support scramble.device_id"
             )
-        result["feature_ctrl"] = {
-            **features,
-            "scramble": {k: v for k, v in scramble.items() if k != "device_id"},
-        }
+        del scramble["device_id"]
     return result
 
 
