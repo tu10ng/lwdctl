@@ -117,15 +117,20 @@ def compile_members(cfg: dict, link: str, gateway: str | None) -> None:
     plan = cfg["deployment"]
     if plan.get("scene", "lwd_cluster") != "lwd_cluster":
         raise ValueError("--link instance/request requires lwd_cluster")
-    if {"discovery", "name"}.intersection(plan):
-        raise ValueError("--link derives discovery and member names from --hosts")
     port_keys = {"ctrl_port", "data_port", "coord_port"}
+    single_edge = "clouds" not in plan
+    if "name" in plan or (
+        "discovery" in plan and not (single_edge and link == "instance")
+    ):
+        raise ValueError("--link derives discovery and member names from --hosts")
+    if single_edge and port_keys.intersection(plan):
+        raise ValueError("use deployment.discovery.coord_ports on a standalone edge")
     if link == "request" and port_keys.intersection(plan):
         raise ValueError("request mode derives DP ports at runtime")
     settings = {
         k: v for k, v in plan.items() if k not in {"edges", "clouds"} | port_keys
     }
-    clouds = plan["clouds"]
+    clouds = plan.get("clouds", [])
     layouts = cfg["layouts"] = {}
     offsets = {"edge": 0, "cloud": 0}
     for name, spec in cfg["instances"].items():
@@ -137,7 +142,7 @@ def compile_members(cfg: dict, link: str, gateway: str | None) -> None:
         local = {**settings, group: [node], "name": spec.pop("member_name")}
         management = spec.pop("management_ip")
         if link == "instance":
-            if role == "edge":
+            if role == "edge" and clouds:
                 local["discovery"] = {
                     "cloud_cidrs": [str(ip_network(c["host"])) for c in clouds],
                     "coord_ports": [plan.get("coord_port", 18000)],

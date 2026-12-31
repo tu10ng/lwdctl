@@ -137,7 +137,7 @@ def manifest_for(
     recipe: str,
     *,
     target: str,
-    remote: str = "origin",
+    remote: str | None = None,
     vllm_ref: str | None = None,
     ascend_ref: str | None = None,
     vllm_repo: Path | None = None,
@@ -145,18 +145,33 @@ def manifest_for(
 ) -> dict[str, Any]:
     sources = {}
     capabilities = {}
-    default = "HEAD" if target == "local" else f"{remote}/{TARGETS[target]}"
-    refs = {
-        "vllm": (vllm_repo, default if vllm_ref is None else vllm_ref),
-        "vllm-ascend": (ascend_repo, default if ascend_ref is None else ascend_ref),
-    }
+    refs = {"vllm": (vllm_repo, vllm_ref), "vllm-ascend": (ascend_repo, ascend_ref)}
     for name, (path, ref) in refs.items():
-        if not ref or not ref.strip():
-            raise ValueError("repository refs must not be empty")
-        local = (
-            target == "local" and (vllm_ref if name == "vllm" else ascend_ref) is None
-        )
+        local = target == "local" and ref is None
         repo = (path or Path(__file__).resolve().parents[2] / name).resolve()
+        if local:
+            ref = "HEAD"
+        elif ref is None:
+            selected = remote
+            if not selected:
+                remotes = _git(repo, "remote").splitlines()
+                team = [
+                    r
+                    for r in remotes
+                    if _git(repo, "remote", "get-url", r)
+                    .rstrip("/")
+                    .removesuffix(".git")
+                    .replace(":", "/")
+                    .endswith(f"/vllm-data-comm/{name}")
+                ]
+                if len(team) > 1:
+                    raise ValueError(f"{repo}: select --remote from {team}")
+                selected = (
+                    team[0] if team else (remotes[0] if len(remotes) == 1 else "origin")
+                )
+            ref = f"{selected}/{TARGETS[target]}"
+        if not ref.strip():
+            raise ValueError("repository refs must not be empty")
         if _git(repo, "rev-parse", "--show-prefix"):
             raise ValueError(f"{repo}: expected a Git repository root")
         commit = _git(

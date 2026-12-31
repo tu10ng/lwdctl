@@ -110,10 +110,10 @@ def render(cfg: dict[str, Any], out: Path, manifest: dict[str, Any]) -> list[Pat
             else:
                 lines.append(shell_env(k, v))
         for k, v in prepend.items():
-            lines.append(f'export {k}="{scalar(v)}${{{k}:+:${k}}}"')
+            lines.append(f'export {k}={shlex.quote(scalar(v))}"${{{k}:+:${k}}}"')
         lines += [
             "",
-            f'MODEL_PATH="${{MODEL_PATH:-{model}}}"',
+            f"MODEL_PATH=${{MODEL_PATH:-{shlex.quote(model)}}}",
             "",
             'vllm serve "$MODEL_PATH" \\',
         ]

@@ -12,8 +12,10 @@ from typing import Any
 import yaml
 
 from lwdctl.choices import Choices, add_options, host_files, select_devices
-from lwdctl.environment import Environment
+from lwdctl.environment import local_machine, resolve_local, unique
 from lwdctl.generate import launch, render
+from lwdctl.probe import probe
+from lwdctl.probe.software import probe_repos
 from lwdctl.recipes import dsv4, dsv41, glm53, qwen36
 from lwdctl.recipes.common import deployment, ucx
 from lwdctl.topology import check_launch, compile_members, compile_topology
@@ -48,13 +50,10 @@ def load(path: Path) -> dict:
     return data
 
 
-def _machine(
-    model, path: Path, role: str, choices: Choices, environment: Environment
-) -> dict:
-    machine = load(path)
+def _machine(model, machine: dict, name: str, role: str, choices: Choices) -> dict:
     if not {"host", "nic", "devices"} <= machine.keys():
         raise ValueError(
-            f"{path}: inventory requires host, nic and devices at the top level"
+            f"{name}: inventory requires host, nic and devices at the top level"
         )
     central = choices.mode == "centralized"
     dynamic = choices.link in ("instance", "request")
@@ -63,9 +62,10 @@ def _machine(
     network = {}
     if not central and getattr(model, "MANAGEMENT", False):
         network = machine.get("launch_networks", {}).get("management", {})
-    management = network.get("env", {}).get("VLLM_HOST_IP", host)
+    management = machine.get("management_ip") or network.get("env", {}).get(
+        "VLLM_HOST_IP", host
+    )
     recipe = model.recipe(central, nic, management)
-    environment.relocate_weights(recipe)
     common = recipe["common"]
     mapped = machine.get("model_paths", {}).get(common.get("model"), {}).get(role)
     if not central and mapped:
@@ -94,20 +94,33 @@ def _machine(
         recipe[role],
     )
     if dynamic:
-        spec.update(member_name=path.stem, management_ip=management)
+        spec.update(member_name=name, management_ip=management)
+    if choices.role:
+        spec.update(devices=None, recipe_model=spec["model"])
     if device and spec["env"].get("GLOO_SOCKET_IFNAME") == "lo":
         spec["env"]["GLOO_SOCKET_IFNAME"] = nic
     return spec
 
 
-def prepare(model, choices: Choices, environment: Environment) -> dict:
+def prepare(
+    model, choices: Choices, machine=None, snapshot=None, host_dir=None
+) -> dict:
     central = choices.mode == "centralized"
     if choices.dynamic and (central or choices.hosts is not None):
         raise ValueError("--dynamic requires LWD and replaces --hosts")
     hosts = choices.dynamic or choices.hosts
-    if not hosts:
-        raise ValueError("select machines explicitly with --hosts or --dynamic")
-    files = host_files(hosts, central, bool(choices.dynamic), environment.host_dir)
+    if choices.role:
+        hosts = f"{choices.role}-{machine['host']}"
+        name = choices.name or hosts
+        groups = {choices.role: [_machine(model, machine, name, choices.role, choices)]}
+    else:
+        files = host_files(hosts, central, bool(choices.dynamic), host_dir)
+        groups = {
+            role: [
+                _machine(model, load(path), path.stem, role, choices) for path in paths
+            ]
+            for role, paths in files.items()
+        }
     device = choices.data_plane == "device"
     if central and (choices.scene or choices.data_plane):
         raise ValueError("--scene and --data-plane are LWD-only")
@@ -129,11 +142,12 @@ def prepare(model, choices: Choices, environment: Environment) -> dict:
             plan["scene"] = choices.scene
         if choices.data_plane:
             plan["data_plane_comm"] = choices.data_plane
-    groups = {
-        role: [_machine(model, path, role, choices, environment) for path in paths]
-        for role, paths in files.items()
-    }
     choices.apply(groups, plan, UniqueSafeLoader)
+    if choices.role:
+        spec = groups[choices.role][0]
+        if spec["host"] != machine["host"]:
+            raise ValueError("use --transport-ip to select a local address")
+        resolve_local(spec, snapshot)
     instances = {}
     cfg = {"hosts": hosts, "instances": instances}
     if central:
@@ -214,13 +228,48 @@ def prepare(model, choices: Choices, environment: Environment) -> dict:
 def _resolve_bundle(
     recipe: str,
     choices: Choices,
-    environment: Environment,
+    args,
     **versions: Any,
 ) -> tuple[dict, dict]:
-    cfg = prepare(MODELS[recipe.removesuffix("-central")], choices, environment)
-    manifest = manifest_for(cfg, recipe, remote=environment.remote, **versions)
-    if environment.path:
-        manifest["environment"] = str(environment.path)
+    machine = snapshot = None
+    if choices.role:
+        if (
+            choices.mode == "centralized"
+            or choices.link not in ("instance", "request")
+            or choices.data_plane == "device"
+            or args.host_dir
+        ):
+            raise ValueError("--role requires --link instance/request and no inventory")
+        snapshot = probe()
+        machine = local_machine(snapshot, args)
+    elif any(
+        v is not None
+        for v in (
+            args.transport_ip,
+            args.management_ip,
+            args.rdma,
+            args.ucx_lib,
+            args.jemalloc,
+        )
+    ):
+        raise ValueError("local probe selectors require --role")
+    cfg = prepare(
+        MODELS[recipe.removesuffix("-central")],
+        choices,
+        machine,
+        snapshot,
+        args.host_dir,
+    )
+    repos = snapshot["software"]["repos"] if snapshot else probe_repos()
+    for key, flag in [("vllm", "vllm"), ("vllm-ascend", "ascend")]:
+        path = getattr(args, flag + "_repo")
+        if not path:
+            path = Path(unique(repos.get(key, []), f"--{flag}-repo"))
+        versions[flag + "_repo"] = path
+    manifest = manifest_for(cfg, recipe, remote=args.remote, **versions)
+    if snapshot:
+        manifest["probe"] = snapshot
+        manifest["member"] = cfg["layouts"][choices.role]["name"]
     manifest.update(hosts=cfg["hosts"], mode=cfg.get("mode", "lwd"))
     if "cloud" in cfg["instances"]:
         args = cfg["instances"]["cloud"]["args"]
@@ -259,6 +308,7 @@ def _resolve_bundle(
 def main() -> int:
     p = argparse.ArgumentParser(prog="lwdctl")
     sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("probe", help="print live container facts as JSON")
     for cmd in ("validate", "generate", "inspect"):
         x = sub.add_parser(cmd)
         x.add_argument("recipe", help="model: " + ", ".join(MODELS))
@@ -268,10 +318,9 @@ def main() -> int:
             help="exact bundle directory (default: timestamped run under dist/)",
         )
         x.add_argument(
-            "--env",
-            type=Path,
-            help="environment YAML (default: env.yaml in the lwdctl checkout)",
+            "--host-dir", type=Path, help="alternative inventory for --hosts/--dynamic"
         )
+        x.add_argument("--remote", help="override Git remote for main/v032")
         x.add_argument(
             "--target",
             choices=TARGETS,
@@ -291,7 +340,9 @@ def main() -> int:
         add_options(x)
     args = p.parse_args()
     try:
-        environment = Environment.read(args.env, UniqueSafeLoader)
+        if args.cmd == "probe":
+            print(json.dumps(probe(), indent=2, ensure_ascii=False))
+            return 0
         recipe = args.recipe.removesuffix("-central")
         if recipe not in MODELS:
             raise ValueError(
@@ -315,6 +366,7 @@ def main() -> int:
             scene=args.scene,
             data_plane=args.data_plane,
             dynamic=args.dynamic,
+            role=args.role,
             link=args.link,
             gateway=args.gateway,
             name=args.name,
@@ -323,12 +375,10 @@ def main() -> int:
         cfg, manifest = _resolve_bundle(
             recipe,
             choices,
-            environment=environment,
+            args,
             target=args.target,
             vllm_ref=args.vllm_ref,
             ascend_ref=args.ascend_ref,
-            vllm_repo=args.vllm_repo or environment.repos.get("vllm"),
-            ascend_repo=args.ascend_repo or environment.repos.get("vllm-ascend"),
         )
         if args.cmd == "validate":
             result = {"valid": True, "instances": list(cfg["instances"])}

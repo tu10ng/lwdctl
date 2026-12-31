@@ -1,70 +1,88 @@
-"""Environment facts are independent of recipe and experiment policy."""
+"""Resolve one local launch from a fresh probe. Never cache host decisions."""
 
-from __future__ import annotations
+import os
+from pathlib import Path
 
-from dataclasses import dataclass, field
-from pathlib import Path, PurePosixPath
-
-import yaml
+from .probe.network import select_network
 
 
-@dataclass(frozen=True)
-class Environment:
-    path: Path | None = None
-    host_dir: Path | None = None
-    weights_root: str | None = None
-    repos: dict[str, Path] = field(default_factory=dict)
-    remote: str = "origin"
-
-    @classmethod
-    def read(cls, path: Path | None, loader: type) -> Environment:
-        if path is None:
-            path = Path(__file__).resolve().parents[1] / "env.yaml"
-            if not path.exists():
-                return cls()
-        path = path.expanduser().resolve()
-        data = yaml.load(path.read_text(encoding="utf-8"), Loader=loader)
-        keys = {"host_dir", "weights_root", "repos", "remote"}
-        if isinstance(data, dict) and "target" in data:
-            raise ValueError(f"{path}: remove target; pass --target on every command")
-        if isinstance(data, dict) and "gateway_urls" in data:
-            raise ValueError(
-                f"{path}: remove gateway_urls; use --link request --gateway URL"
-            )
-        if isinstance(data, dict) and "hosts" in data:
-            raise ValueError(
-                f"{path}: remove hosts; select machines with --hosts or --dynamic"
-            )
-        if not isinstance(data, dict) or data.keys() - keys:
-            raise ValueError(f"{path}: expected environment keys {sorted(keys)}")
-        repos = data.pop("repos", {})
-        if not isinstance(repos, dict) or repos.keys() - {"vllm", "vllm-ascend"}:
-            raise ValueError("repos expects vllm and/or vllm-ascend paths")
-        if not all(
-            isinstance(v, str) and v.strip() for v in (*data.values(), *repos.values())
-        ):
-            raise ValueError(f"{path}: expected non-empty strings")
-        if (
-            "weights_root" in data
-            and not PurePosixPath(data["weights_root"]).is_absolute()
-        ):
-            raise ValueError("weights_root must be an absolute container path")
-
-        def local(value: str) -> Path:
-            return (path.parent / Path(value).expanduser()).resolve()
-
-        if "host_dir" in data:
-            data["host_dir"] = local(data["host_dir"])
-        return cls(
-            path=path,
-            repos={k: local(v) for k, v in repos.items()},
-            **data,
+def unique(options, flag):
+    if len(options) != 1:
+        raise ValueError(
+            f"select {flag}; candidates: {', '.join(options) or 'none detected'}"
         )
+    return options[0]
 
-    def relocate_weights(self, cfg: dict) -> None:
-        if self.weights_root:
-            for spec in cfg.values():
-                if model := spec.get("model"):
-                    spec["model"] = str(
-                        PurePosixPath(self.weights_root) / PurePosixPath(model).name
-                    )
+
+def trusted(path: Path) -> bool:
+    if os.name != "posix":
+        return False
+    path = path.resolve()
+    for component in (path, *path.parents):
+        stat = component.stat()
+        if stat.st_uid not in (0, os.geteuid()) or stat.st_mode & 0o022:
+            return False
+    return True
+
+
+def local_machine(snapshot, args):
+    info = snapshot["network"]
+    software = snapshot["software"]
+    net = select_network(info, args.transport_ip, args.management_ip, args.rdma)
+    ucx = args.ucx_lib or Path(unique(software["ucx"], "--ucx-lib"))
+    ucx = ucx.resolve(strict=True)
+    libs = [
+        ucx / name for name in ("libucp.so", "libucp.so.0") if (ucx / name).is_file()
+    ]
+    if not libs:
+        raise ValueError(f"no libucp.so or libucp.so.0 in {ucx}")
+    if not args.ucx_lib and not all(trusted(lib) for lib in [ucx, *libs]):
+        raise ValueError(
+            f"check UCX directory ownership and explicitly approve with --ucx-lib {ucx}"
+        )
+    prepend = {"LD_LIBRARY_PATH": str(ucx)}
+    jemalloc = args.jemalloc
+    if not jemalloc and software["jemalloc"]:
+        jemalloc = Path(unique(software["jemalloc"], "--jemalloc"))
+        if not trusted(jemalloc):
+            raise ValueError(
+                f"check library ownership and explicitly approve with --jemalloc {jemalloc}"
+            )
+    if jemalloc:
+        if not jemalloc.is_file():
+            raise ValueError(f"no jemalloc library at {jemalloc}")
+        prepend["LD_PRELOAD"] = str(jemalloc.resolve())
+    if any(":" in p or any(c.isspace() for c in p) for p in prepend.values()):
+        raise ValueError("library paths must not contain whitespace or colons")
+    return {
+        **net,
+        "devices": ",".join(info["devices"]),
+        "prepend": prepend,
+        "ucx": {"env": {"UCX_NET_DEVICES": net["ucx_net_devices"]}},
+    }
+
+
+def resolve_local(spec, snapshot):
+    role = spec["role"]
+    visible = snapshot["network"]["devices"]
+    ids = spec["devices"]
+    if ids is None:
+        if not visible:
+            raise ValueError(
+                "no visible NPU IDs; check device mapping or specify --edge-device / --cloud-devices"
+            )
+        ids = (
+            ",".join(visible[: spec["tp"] * spec["dp"]])
+            if all(type(spec[k]) is int for k in ("tp", "dp"))
+            else ""
+        )
+    if visible and any(i.strip() not in visible for i in str(ids).split(",")):
+        raise ValueError(f"{role}: devices {ids} outside visible IDs {visible}")
+    spec["devices"] = ids
+    model = Path(spec["model"])
+    default_model = spec.pop("recipe_model")
+    if not (model / "config.json").is_file():
+        if default_model != spec["model"]:
+            raise ValueError(f"missing {model}/config.json")
+        candidates = snapshot["software"]["models"].get(model.name, [])
+        spec["model"] = unique(candidates, f"--set {role}.model=PATH for {model.name}")

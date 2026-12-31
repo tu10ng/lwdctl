@@ -6,23 +6,39 @@ The generated Bash files are the delivery artifact and the final launch path. Th
 
 ## Run inside an existing container
 
-Run from the checkout with `uv run`; no user-wide tool installation or home-directory configuration. For the first run in the container:
+Run in the same Linux container and network namespace as inference. No environment YAML or host inventory is needed for `--role`. Probe prints JSON without starting services; local generation probes again and saves the snapshot in the bundle manifest, not a shared cache.
 
 ```bash
 cd /home/nightshift/lwdctl
-cp -n env.example.yaml env.yaml
-# Check the two source directories and remote in env.yaml.
+uv run lwdctl probe
+
+# On 195 (cloud), using the checked-out sources:
+uv run lwdctl generate qwen36 --target local --role cloud --link instance --cloud-tp 2 -o dist/cloud
+# On 194 (edge), allow discovery only at the cloud transport address:
+uv run lwdctl generate qwen36 --target local --role edge --link instance --cloud-cidr 195.32.1.2/32 -o dist/edge
+```
+
+Each command generates only its local script and `topology_<role>.yaml`. Check the selected cards, library paths and source revisions before running `bash dist/cloud/start_cloud.sh` or `bash dist/edge/start_edge.sh` on the respective node. For request links replace `--link instance` with `--link request` on both and replace the edge CIDR with `--gateway URL`. Set `--name` if multiple members of the same role share an IP. No peer compatibility, port availability, NPU occupancy or connectivity checks are performed.
+
+- The probe looks for IPv4/RDMA mappings, Ascend IDs, local Git checkouts, CANN, UCX, jemalloc and model directories with `config.json` in common locations. It does not import vLLM or test ABI compatibility. It is not a full filesystem scan.
+- Resolve ambiguous networks with `--transport-ip`, `--management-ip`, `--rdma DEVICE:PORT`. If RDMA mapping is unavailable supply both transport IP and RDMA device. Resolve library choices with `--ucx-lib DIR` and `--jemalloc FILE` only after checking ownership. UCX is required; missing jemalloc is omitted. Use trusted containers, repositories and weights only.
+- By default take the first visible IDs needed by TP × DP, **not necessarily idle cards**. Override with `--edge-device` or `--cloud-devices`. Model resolution uses the recipe path first, then a unique directory with the same basename; override with `--set cloud.model=/path` or `--set edge.model=/path`.
+
+### Inventory-based generation (including offline and static bundles)
+
+```bash
+cd /home/nightshift/lwdctl
 uv run lwdctl generate dsv41 --target v032 --link instance --hosts 194-189 -o dist/base
 uv run lwdctl generate dsv41 --target v032 --centralized --hosts 189 -o dist/control
 uv run lwdctl generate dsv41 --target v032 --link instance --hosts 194-189 --cloud-tp 2 --cloud-dp 4 --max-model-len 262144 -o dist/dp4
 uv run lwdctl generate dsv4 --target v032 --link instance --hosts 194-189 --apc -o dist/apc
 ```
 
-From elsewhere: `uv run --project /home/nightshift/lwdctl lwdctl generate dsv41 --target v032 --link instance --hosts 194-189`. The default `env.yaml` lives beside `pyproject.toml` and is ignored by Git. `--env PATH` explicitly selects another file. No environment file is required for sibling source checkouts. Use model names, not YAML recipe paths. Output paths remain relative to the caller.
+From elsewhere: `uv run --project /home/nightshift/lwdctl lwdctl generate dsv41 --target v032 --link instance --hosts 194-189`. The old `env.yaml` is no longer read; `--env` has been removed. Use model names, not YAML recipe paths. Output paths remain relative to the caller.
 
-Select machines and `--target local|main|v032` **on every command**, even with two explicit refs. Remove `target` from `env.yaml`. For UCX clusters also select `--link instance` or `--link request`. Legacy fixed pairs require `--link static`. Centralized runs take one cloud ID. Neither recipes nor environment files select machines.
+Select machines and `--target local|main|v032` **for generate, validate and inspect**, even with two explicit refs. For UCX clusters also select `--link instance` or `--link request`. Legacy fixed pairs require `--link static`. Centralized runs take one cloud ID. Neither recipes nor environment files select machines.
 
-Repository and inventory paths are relative to the environment file if not absolute. `weights_root` is a target container path; omit it to keep existing per-role locations. Repository paths select code to inspect, not the interpreter or PYTHONPATH on a remote node. Ensure both nodes run matching sources.
+Use `--host-dir DIR` for a custom inventory and `--set cloud.model=PATH` or `--set edge.model=PATH` for weights. Relative CLI paths resolve from the working directory. Repository paths select code to inspect, not the interpreter or PYTHONPATH on a remote node. Ensure both nodes run matching sources.
 
 Compare `manifest.yaml` for source revisions and placement, `resolved.yaml` for per-instance launch arguments and environment, and `topology.yaml` for LWD connections. These are generation-time values, not runtime measurements. Avoid including secrets in overrides or shared bundles.
 
@@ -36,7 +52,7 @@ bash dist/request/start_cloud.sh
 EDGE_DEVICE=3 bash dist/request/start_edge.sh
 ```
 
-Pass `--gateway URL` on every `--link request` command (including `inspect` and `validate`). Other modes reject it. Remove any old `gateway_urls` section from `env.yaml`; there is no fallback or model-based lookup. Supply the full chat route, not a console address or provider credential. The gateway must already route to the desired cloud coordination listener, not the inference API. Selecting hosts does **not** modify or restrict gateway routing. Check both management and transport routes before launch; no network settings are changed.
+Pass `--gateway URL` on `--link request` when generating an edge (including `--hosts` bundles, `inspect` and `validate`). A standalone cloud and other modes reject it. Supply the full chat route, not a console address or provider credential. The gateway must already route to the desired cloud coordination listener, not the inference API. Selecting hosts does **not** modify or restrict gateway routing. Check both management and transport routes before launch; no network settings are changed.
 
 Instance mode scans only selected cloud IPs at the configured coordination base (18000 by default), with explicit DP rows. Request mode omits discovery and DP rows; vLLM derives DP endpoints from the transport `VLLM_HOST_IP`. Cloud gateway HTTP uses the management address when available. Both modes use identical scripts, stable inventory names and separate per-member topologies. Multi-host example: `--hosts 194,18-189,232 --link instance`; numbered scripts use matching numbered topologies. Default output adds `/instance` or `/request` before the run timestamp. The older `--dynamic` form below generates a single scan member only.
 
@@ -103,7 +119,7 @@ uv run lwdctl validate dsv4 --link instance --hosts 194-189 --target v032 --asce
 
 `--target local` reads the actual vLLM working-tree topology, including uncommitted edits. Both repositories record HEAD, worktree path and dirty status; the topology digest identifies the inspected bytes. This is not a backup of dirty changes. Explicit `--vllm-ref HEAD --ascend-ref HEAD` instead selects committed files. Explicit refs override the selected target for those repositories.
 
-`main` and `v032` select local `origin/main` and `origin/releases/v0.32.0` respectively in both repositories (replace `origin` via environment `remote`). A per-repo branch, tag or SHA overrides the preset. Paths default to `../vllm` and `../vllm-ascend` relative to the lwdctl checkout for source installs; override with `--vllm-repo` and `--ascend-repo`. Update local refs yourself if needed. No checkout or fetch is requested; revision targets exclude uncommitted edits.
+`main` and `v032` select local remote-tracking `main` and `releases/v0.32.0` respectively in both repositories. Prefer a unique vllm-data-comm remote, otherwise the sole remote or origin; override with `--remote`. A per-repo branch, tag or SHA overrides the preset. Repository discovery checks sibling directories, Python paths and common workspaces such as `/vllm-workspace`; override with `--vllm-repo` and `--ascend-repo`. Update local refs yourself if needed. No checkout or fetch is requested; revision targets exclude uncommitted edits.
 
 Each generation writes `manifest.yaml` with the preset, effective refs, full commits and detected capabilities. For all targets, `inspect` returns `manifest` and `config`; `validate` includes the manifest in its JSON. Use separate output directories for different bundles.
 

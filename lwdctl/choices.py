@@ -20,6 +20,16 @@ def add_options(parser: ArgumentParser) -> None:
     mode.add_argument("--lwd", dest="mode", action="store_const", const="lwd")
     placement = parser.add_mutually_exclusive_group(required=True)
     placement.add_argument(
+        "--role",
+        choices=("edge", "cloud"),
+        help="probe this container and generate one local member",
+    )
+    parser.add_argument("--transport-ip")
+    parser.add_argument("--management-ip")
+    parser.add_argument("--rdma", metavar="DEVICE:PORT")
+    parser.add_argument("--ucx-lib", type=Path)
+    parser.add_argument("--jemalloc", type=Path)
+    placement.add_argument(
         "--dynamic",
         metavar="ROLE-ID",
         help="one dynamic host, e.g. edge-194 or cloud-189",
@@ -185,9 +195,12 @@ class Choices:
     apc: bool | None = None
     link: str | None = None
     gateway: str | None = None
+    role: str | None = None
 
     def apply(self, groups: dict, plan: dict | None, loader: type) -> None:
-        if self.link == "request" and not self.gateway:
+        if self.role == "cloud" and self.gateway is not None:
+            raise ValueError("--gateway belongs on the request edge only")
+        if self.link == "request" and self.role != "cloud" and not self.gateway:
             raise ValueError("--link request requires --gateway URL")
         if self.gateway is not None:
             if self.link != "request":
@@ -212,8 +225,15 @@ class Choices:
             plan["name"] = self.name or self.dynamic
             if self.cloud_cidrs:
                 plan["discovery"] = {"cloud_cidrs": list(self.cloud_cidrs)}
+        elif self.role and plan is not None:
+            if self.cloud_cidrs:
+                if self.role != "edge" or self.link != "instance":
+                    raise ValueError("--cloud-cidr requires an instance edge")
+                plan["discovery"] = {"cloud_cidrs": list(self.cloud_cidrs)}
         elif self.name or self.cloud_cidrs:
-            raise ValueError("--name and --cloud-cidr require --dynamic")
+            raise ValueError(
+                "--name and --cloud-cidr require --dynamic or a local LWD member"
+            )
         if self.early_recv is not None:
             if plan is None:
                 raise ValueError("--early-recv is LWD-only")
